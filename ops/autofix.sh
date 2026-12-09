@@ -30,5 +30,5 @@ removed or renamed in Home Assistant, the mini PC helper is down), do not guess 
 Either way, finish by writing ~/.csa-tests/fix-summary.md with: what failed, the root cause, what you changed (or what the
 user must do), and how to deploy it. Keep changes minimal."
 tmux new-session -d -s "$SESSION" -c "$REPO" \
-  "claude --settings $HOME/.csa-tests/ops/autofix-settings.json $(printf '%q' "$PROMPT"); bash"
+  "set -a; [ -f ~/.config/environment.d/claude-oauth.conf ] && . ~/.config/environment.d/claude-oauth.conf; set +a; claude --settings $HOME/.csa-tests/ops/autofix-settings.json $(printf '%q' "$PROMPT"); bash"
 echo "started autofix on $BRANCH"
