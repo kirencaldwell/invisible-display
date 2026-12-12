@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Recipes: owns the recipe shown on the e-ink display.
 
-Paste a messy recipe -> Claude (on the mini PC, through the CSA helper service) formats it -> pin it to the display.
+Paste a messy recipe, a link to one, or upload a PDF or photo of one -> Claude (on the mini PC, through the CSA helper service) formats it -> pin it to the display.
 Other add-ons (CSA Recipes) send their recipes here to be pinned, so there is one place that says what's on screen.
 State lives in /data/state.json: {pinned: recipe | null, saved: [recipe, ...]}.
 
   GET  /              web UI (relative links, works behind Home Assistant ingress)
   GET  /api/state     {pinned, saved}
-  POST /api/format    {text, show}   format pasted text, save it, optionally pin it
+  POST /api/format    {text | url | file (base64 PDF or image), name, show}
+                                     format it, save it, optionally pin it (text that is only a link counts as a url;
+                                     the helper fetches links and reads files)
   POST /api/pin       {recipe} pin (and save) a recipe | {index} pin saved recipe N | {index: null} unpin
   POST /api/delete    {index}        remove a saved recipe (unpins it if it was showing)
   GET  /pinned.json   {recipe: {...} | null}, polled by the display add-on
@@ -15,9 +17,12 @@ State lives in /data/state.json: {pinned: recipe | null, saved: [recipe, ...]}.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import logging
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
@@ -26,6 +31,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 log = logging.getLogger("recipes")
 DEFAULTS = {"helper_url": "", "helper_token": "", "display_url": "", "csa_url": ""}
 MAX_SAVED = 30
+MAX_FILE = 15_000_000
+URL_ONLY = re.compile(r"^https?://\S+$", re.I)
 
 
 class UserError(Exception):
@@ -66,6 +73,8 @@ def clean_recipe(r: dict) -> dict | None:
         rec = {"title": str(r["title"]).strip(), "servings": r.get("servings"), "minutes": r.get("minutes"),
                "ingredients": [{"item": str(i["item"]).strip(), "from_box": bool(i.get("from_box"))} for i in r["ingredients"]],
                "steps": [str(s).strip() for s in r["steps"]]}
+        if r.get("source"):
+            rec["source"] = str(r["source"]).strip()[:500]
     except (KeyError, TypeError):
         return None
     return rec if rec["title"] and rec["ingredients"] and rec["steps"] else None
@@ -172,10 +181,24 @@ class Handler(BaseHTTPRequestHandler):
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             if path == "/api/format":
                 text = str(req.get("text", "")).strip()
-                if len(text) < 20:
-                    raise UserError("Paste the recipe text first.")
-                out = helper(self.opts, "/format", json.dumps({"text": text, "items": csa_items(self.opts)}).encode(),
-                             "application/json")
+                body = {"items": csa_items(self.opts)}
+                if req.get("file"):
+                    try:
+                        size = len(base64.b64decode(req["file"], validate=True))
+                    except (binascii.Error, ValueError):
+                        raise UserError("That file didn't upload properly. Try again.")
+                    if size > MAX_FILE:
+                        raise UserError("That file is too big (15 MB at most).")
+                    body["file"], source = req["file"], str(req.get("name") or "uploaded file")
+                elif URL_ONLY.match(text) or req.get("url"):
+                    body["url"] = source = str(req.get("url") or text).strip()
+                elif len(text) >= 20:
+                    body["text"], source = text, ""
+                else:
+                    raise UserError("Paste a recipe or a link, or choose a PDF or photo first.")
+                out = helper(self.opts, "/format", json.dumps(body).encode(), "application/json")
+                if source:
+                    out["recipe"]["source"] = source
                 recipe = clean_recipe(out["recipe"])
                 if not recipe:
                     raise UserError("Couldn't find a recipe in that text.")

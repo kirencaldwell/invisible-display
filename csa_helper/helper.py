@@ -3,26 +3,37 @@
 
   POST /letter    body = image bytes             -> {"items": [{"name", "quantity"}]}
   POST /recipes   body = {"items": [...], "count": 4, "notes": "", "request": ""}  -> {"recipes": [...]}
-  POST /format    body = {"text": "<pasted recipe>", "items": [{"name"}...]}  -> {"recipe": {...}}
+  POST /format    body = {"text": "<pasted recipe>" | "url": "https://..." | "file": "<base64 PDF or image>",
+                          "items": [{"name"}...]}  -> {"recipe": {...}}
+                  A url is fetched here: the page's schema.org Recipe data if it has some (most recipe sites do), else
+                  the page's text; a link straight to a PDF or image is handled like an uploaded file.
   POST /plan      body = {"items", "meals", "notes", "request", "have": [...], "avoid": [...], "keep": [titles]}
                                                   -> {"recipes": [...], "grocery": [{"item", "for": [titles]}]}
   GET  /health
 
 Every request needs `Authorization: Bearer <token>` (the token in ~/.csa-helper/token). Claude Code runs headless
-(`claude -p`) with only the tools it needs: Read for the letter photo, none for recipes.
+(`claude -p`) with only the tools it needs: Read for the letter photo and uploaded recipe files, none otherwise.
 """
 from __future__ import annotations
 
 import argparse
+import base64
+import html
+import html.parser
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger("csa-helper")
@@ -62,9 +73,8 @@ Reply with ONLY a JSON object and no other text:
 Set from_box true only for ingredients that come from the CSA box list."""
 
 
-FORMAT_PROMPT = """Below is a recipe someone copied from a web page or chat. It may contain junk (menus, ads, tips,
-follow-up questions) and may contain several versions. Extract ONE recipe: if there is an original and an adjusted or scaled
-version, use the adjusted one. Keep the amounts exactly as written, don't invent anything, and fix obvious formatting problems.
+FORMAT_RULES = """Extract ONE recipe: if there is an original and an adjusted or scaled version, use the adjusted one.
+Keep the amounts exactly as written, don't invent anything, and fix obvious formatting problems.
 Make it short enough for a small e-ink screen: at most 10 ingredients (merge optional garnishes into one line) and at most
 8 steps, one sentence each, keeping important times and temperatures. Use plain ASCII fractions like 1/2 and ranges like 2-3.
 {box}Reply with ONLY a JSON object and no other text:
@@ -72,9 +82,18 @@ Make it short enough for a small e-ink screen: at most 10 ingredients (merge opt
   "ingredients": [{{"item": "2 tbsp butter", "from_box": false}}],
   "steps": ["...", "..."]}}
 (servings may be text like "3-4"; minutes is total time as a number, estimate it if not stated.)
+If there is no recipe at all, reply with {{}}."""
+
+FORMAT_PROMPT = """Below is a recipe someone copied from a web page or chat. It may contain junk (menus, ads, tips,
+follow-up questions) and may contain several versions.
+""" + FORMAT_RULES + """
 
 --- RECIPE TEXT ---
 {text}"""
+
+FILE_PROMPT = """Read the file {name}. It should contain a recipe: a PDF (a saved web page, a cookbook scan, a recipe card) or
+a photo of one. If it is long, look through it for the recipe; if it holds several recipes, use the first complete one.
+""" + FORMAT_RULES
 
 
 class HelperError(Exception):
@@ -117,18 +136,202 @@ def recipes(items: list, count: int, notes: str, request: str = "") -> list:
         return run_claude(RECIPE_PROMPT.format(items=listing, n=count, notes=notes), "", d)
 
 
-def format_recipe(req: dict) -> dict:
-    text = str(req["text"]).strip()[:20000]
+MAX_TEXT = 40_000
+MAX_FILE = 15_000_000
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+
+
+def file_kind(data: bytes) -> str | None:
+    """File name extension for a PDF or an image Claude can read, from its first bytes."""
+    if data[:5] == b"%PDF-":
+        return "pdf"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    return None
+
+
+def check_public(url: str) -> None:
+    """Only public http(s) pages: a link must not reach the mini PC or anything else on the home network."""
+    p = urllib.parse.urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise HelperError("That doesn't look like a web link (it should start with https://)")
+    try:
+        addrs = {a[4][0] for a in socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80))}
+    except socket.gaierror as exc:
+        raise HelperError(f"Couldn't find the site {p.hostname}") from exc
+    for a in addrs:
+        ip = ipaddress.ip_address(a.split("%")[0])
+        if not ip.is_global:
+            raise HelperError("Only links to public web pages work")
+
+
+class PublicRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        check_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch(url: str) -> tuple[str, bytes]:
+    """(content type, body) of a public URL."""
+    check_public(url)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9",
+        "Accept": "text/html,application/xhtml+xml,application/pdf;q=0.9,image/*;q=0.8,*/*;q=0.5"})
+    try:
+        with urllib.request.build_opener(PublicRedirects).open(req, timeout=25) as r:
+            return r.headers.get_content_type(), r.read(MAX_FILE + 1)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403, 429, 503):
+            raise HelperError(f"That site blocked the download ({exc.code}). Copy the recipe text from the page and "
+                              "paste it instead, or save the page as a PDF and upload that.") from exc
+        raise HelperError(f"The site answered {exc.code} for that link") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise HelperError("Couldn't load that link") from exc
+
+
+def find_ld_recipe(obj):
+    """The first schema.org Recipe in a JSON-LD blob (it may be nested in @graph, a list, or mainEntity)."""
+    if isinstance(obj, list):
+        for o in obj:
+            r = find_ld_recipe(o)
+            if r:
+                return r
+    elif isinstance(obj, dict):
+        t = obj.get("@type")
+        if "Recipe" in (t if isinstance(t, list) else [t]):
+            return obj
+        for k in ("@graph", "mainEntity", "itemListElement"):
+            if k in obj:
+                r = find_ld_recipe(obj[k])
+                if r:
+                    return r
+    return None
+
+
+def plain(s) -> str:
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", str(s)))).strip()
+
+
+def ld_steps(x) -> list[str]:
+    if isinstance(x, str):
+        return [plain(x)] if plain(x) else []
+    if isinstance(x, list):
+        return [s for i in x for s in ld_steps(i)]
+    if isinstance(x, dict):
+        if "itemListElement" in x:           # HowToSection
+            inner = ld_steps(x["itemListElement"])
+            return ([f"({plain(x['name'])})"] if x.get("name") else []) + inner
+        return ld_steps(x.get("text") or x.get("name") or "")
+    return []
+
+
+def ld_text(r: dict) -> str | None:
+    ingredients = [plain(i) for i in (r.get("recipeIngredient") or r.get("ingredients") or []) if plain(i)]
+    steps = ld_steps(r.get("recipeInstructions") or [])
+    if not ingredients or not steps:
+        return None
+    y = r.get("recipeYield")
+    lines = [f"Title: {plain(r.get('name', ''))}",
+             f"Yield: {plain(y[0] if isinstance(y, list) and y else y or '')}",
+             f"Total time (ISO 8601): {r.get('totalTime') or r.get('cookTime') or ''}",
+             "Ingredients:"] + [f"- {i}" for i in ingredients] + ["Steps:"] + [f"{n}. {s}" for n, s in enumerate(steps, 1)]
+    return "\n".join(lines)
+
+
+class PageText(html.parser.HTMLParser):
+    """Visible text of a page, without scripts, menus, headers, footers and forms."""
+    SKIP = {"script", "style", "noscript", "svg", "nav", "header", "footer", "form", "aside", "iframe", "template"}
+    BLOCK = {"p", "div", "li", "br", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "section", "article", "ol", "ul"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip, self.ld, self.in_ld = [], 0, [], False
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "script" and ("type", "application/ld+json") in [(k, (v or "").lower()) for k, v in attrs]:
+            self.in_ld = True
+            self.ld.append("")
+        if tag in self.SKIP:
+            self.skip += 1
+        if tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP and self.skip:
+            self.skip -= 1
+        if tag == "script":
+            self.in_ld = False
+
+    def handle_data(self, data):
+        if self.in_ld:
+            self.ld[-1] += data
+        elif not self.skip:
+            self.out.append(data)
+
+    def text(self) -> str:
+        lines = (re.sub(r"[ \t\xa0]+", " ", l).strip() for l in "".join(self.out).splitlines())
+        return "\n".join(l for l in lines if l)
+
+
+def page_recipe_text(body: bytes, charset_hint: str = "utf-8") -> str:
+    doc = body.decode(charset_hint, "replace")
+    p = PageText()
+    p.feed(doc)
+    for blob in p.ld:
+        try:
+            r = find_ld_recipe(json.loads(blob))
+        except ValueError:
+            continue
+        if r and (t := ld_text(r)):
+            log.info("using the page's schema.org recipe data")
+            return t
+    log.info("no schema.org recipe data; using the page text")
+    return p.text()
+
+
+def format_text(text: str, box: str) -> dict:
+    text = text.strip()[:MAX_TEXT]
     if len(text) < 20:
         raise HelperError("That's too short to be a recipe")
+    with tempfile.TemporaryDirectory(prefix="csa-") as d:
+        return run_claude(FORMAT_PROMPT.format(box=box, text=text), "", d, kind="object")
+
+
+def format_file(data: bytes, box: str) -> dict:
+    if len(data) > MAX_FILE:
+        raise HelperError("That file is too big (15 MB at most)")
+    ext = file_kind(data)
+    if not ext:
+        raise HelperError("Upload a PDF or a photo (JPEG, PNG or WebP)")
+    with tempfile.TemporaryDirectory(prefix="csa-") as d:
+        name = f"recipe.{ext}"
+        with open(os.path.join(d, name), "wb") as f:
+            f.write(data)
+        return run_claude(FILE_PROMPT.format(name=name, box=box), "Read", d, kind="object")
+
+
+def format_recipe(req: dict) -> dict:
     box = ""
     if req.get("items"):
         box = ("These items came in the household's CSA box; set from_box true for ingredients that are one of them: "
                + ", ".join(i["name"] for i in req["items"]) + ".\n")
-    with tempfile.TemporaryDirectory(prefix="csa-") as d:
-        out = run_claude(FORMAT_PROMPT.format(box=box, text=text), "", d, kind="object")
+    if req.get("file"):
+        out = format_file(base64.b64decode(req["file"]), box)
+    elif req.get("url"):
+        ctype, body = fetch(str(req["url"]).strip())
+        if len(body) > MAX_FILE:
+            raise HelperError("That page is too big")
+        out = format_file(body, box) if file_kind(body) else format_text(page_recipe_text(body), box)
+    else:
+        out = format_text(str(req.get("text", "")), box)
     if not out.get("title") or not out.get("ingredients") or not out.get("steps"):
-        raise HelperError("Couldn't find a recipe in that text")
+        raise HelperError("Couldn't find a recipe there")
     return {"recipe": out}
 
 
@@ -181,7 +384,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             return self._send(401, {"error": "bad token"})
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 20_000_000:
+        if n > 25_000_000:
             return self._send(413, {"error": "too large"})
         body = self.rfile.read(n)
         try:
