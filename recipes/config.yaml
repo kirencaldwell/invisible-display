@@ -1,7 +1,7 @@
 name: Recipes
-version: "0.2.0"
+version: "0.3.0"
 slug: recipes
-description: Paste any recipe, have Claude tidy it up, and show it on the e-ink display
+description: Paste a recipe or a link, or upload a PDF or photo; Claude tidies it up for the e-ink display
 arch:
   - aarch64
   - amd64

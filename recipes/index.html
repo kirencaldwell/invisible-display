@@ -31,6 +31,10 @@
   .recipe details summary { cursor: pointer; color: var(--green-d); font-weight: 600; margin: 8px 0; }
   .recipe ul, .recipe ol { margin: 6px 0 10px; padding-left: 22px; }
   .recipe li.box { font-weight: 600; }
+  .file { display:flex; align-items:center; gap:8px; margin-top:10px; padding:8px 12px; border:1px dashed var(--line); border-radius:10px; }
+  .file b { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .recipe .src { font-size: 13px; color: var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .recipe .src a { color: var(--green-d); }
   .pinned { outline: 2px solid var(--green); outline-offset: 8px; border-radius: 4px; }
   .badge { display:inline-block; background: var(--green); color:#fff; border-radius: 8px; padding: 1px 8px; font-size: 12px; font-weight: 600; margin-left: 8px; vertical-align: middle; }
   .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: s .8s linear infinite; vertical-align: -2px; margin-right: 8px; }
@@ -44,9 +48,14 @@
   <section class="card" id="pinbar" hidden></section>
 
   <section class="card">
-    <h2>Paste a recipe</h2>
-    <div class="muted" style="margin-bottom:8px">Paste one from anywhere, messy is fine. Claude tidies it up for the display.</div>
-    <textarea id="pasted" rows="6" placeholder="Paste the recipe text here…"></textarea>
+    <h2>Add a recipe</h2>
+    <div class="muted" style="margin-bottom:8px">Paste the recipe or a link to it, or upload a PDF or photo. Messy is fine: Claude tidies it up for the display.</div>
+    <textarea id="pasted" rows="6" placeholder="Paste the recipe text, or a link like https://…"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="secondary" id="pick">📄 Upload PDF or photo</button>
+      <input type="file" id="file" accept="application/pdf,image/jpeg,image/png,image/webp,image/*" hidden>
+    </div>
+    <div class="file" id="chosen" hidden><span>📄</span><b id="chosenName"></b><button class="plain" id="unpick" title="Remove">✕</button></div>
     <div class="row" style="margin-top:12px">
       <button id="fmtShow">Format &amp; show on display</button>
       <button class="secondary" id="fmtOnly">Format only</button>
@@ -64,6 +73,8 @@
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 let S = { pinned: null, saved: [] };
+let picked = null;   // {name, file: base64}
+const isLink = t => /^https?:\/\/\S+$/i.test(t.trim());
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) });
@@ -86,7 +97,8 @@ const isPinned = r => S.pinned && S.pinned.title === r.title;
 function card(r, n) {
   return `<div class="recipe ${isPinned(r) ? "pinned" : ""}">
     <h3>${esc(r.title)}${isPinned(r) ? '<span class="badge">On display</span>' : ""}</h3>
-    <div class="meta">${[r.servings && r.servings + " servings", r.minutes && r.minutes + " min"].filter(Boolean).join(" · ")}</div>
+    <div class="meta">${[r.servings && (/^[\d\s\-–\/]+$/.test(String(r.servings)) ? r.servings + " servings" : r.servings), r.minutes && r.minutes + " min"].filter(Boolean).join(" · ")}</div>
+    ${r.source ? `<div class="src">From ${/^https?:\/\//i.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener">${esc(r.source.replace(/^https?:\/\/(www\.)?/i, ""))}</a>` : esc(r.source)}</div>` : ""}
     <details><summary>Ingredients &amp; steps</summary>
       <ul>${r.ingredients.map(i => `<li class="${i.from_box ? "box" : ""}">${esc(i.item)}</li>`).join("")}</ul>
       <ol>${r.steps.map(s => `<li>${esc(s)}</li>`).join("")}</ol></details>
@@ -103,12 +115,32 @@ function render() {
   if (S.pinned) $("pinbar").innerHTML = `<h2>On the e-ink display</h2><b>${esc(S.pinned.title)}</b>
     <div class="row" style="margin-top:10px"><button class="secondary" data-unpin>Remove from display</button></div>`;
 }
+function showPicked() {
+  $("chosen").hidden = !picked;
+  $("chosenName").textContent = picked ? picked.name : "";
+}
+$("pick").onclick = () => $("file").click();
+$("unpick").onclick = () => { picked = null; $("file").value = ""; showPicked(); };
+$("file").onchange = () => {
+  const f = $("file").files[0];
+  $("err").textContent = "";
+  if (!f) return;
+  if (f.size > 15e6) { $("err").textContent = "That file is too big (15 MB at most)."; $("file").value = ""; return; }
+  const rd = new FileReader();
+  rd.onload = () => { picked = { name: f.name, file: String(rd.result).split(",")[1] }; showPicked(); };
+  rd.onerror = () => { $("err").textContent = "Couldn't read that file."; };
+  rd.readAsDataURL(f);
+};
 for (const [id, show] of [["fmtShow", true], ["fmtOnly", false]]) $(id).onclick = () => {
-  const text = $("pasted").value;
-  if (text.trim().length < 20) { $("err").textContent = "Paste the recipe text first."; return; }
-  return run("Formatting the recipe… (about 20 seconds)", async () => {
-    const s = await api("api/format", { text, show });
-    $("pasted").value = "";
+  const text = $("pasted").value.trim();
+  let body, msg;
+  if (picked) { body = { file: picked.file, name: picked.name, show }; msg = "Reading the file… (up to a minute)"; }
+  else if (isLink(text)) { body = { url: text, show }; msg = "Fetching the page… (about 30 seconds)"; }
+  else if (text.length >= 20) { body = { text, show }; msg = "Formatting the recipe… (about 20 seconds)"; }
+  else { $("err").textContent = "Paste a recipe or a link, or choose a PDF or photo first."; return; }
+  return run(msg, async () => {
+    const s = await api("api/format", body);
+    $("pasted").value = ""; picked = null; $("file").value = ""; showPicked();
     return s;
   });
 };
