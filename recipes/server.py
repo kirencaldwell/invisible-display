@@ -3,7 +3,8 @@
 
 Paste a messy recipe, a link to one, or upload a PDF or photo of one -> Claude (on the mini PC, through the CSA helper service) formats it -> pin it to the display.
 Other add-ons (CSA Recipes) send their recipes here to be pinned, so there is one place that says what's on screen.
-State lives in /data/state.json: {pinned: recipe | null, saved: [recipe, ...]}.
+State lives in /data/state.json: {pinned, pinned_at, saved: [recipe, ...], ratings: [...], to_rate: [title, ...]}.
+When a recipe leaves the display (another one is pinned, or it is removed) it is queued to ask "How was it?".
 
   GET  /              web UI (relative links, works behind Home Assistant ingress)
   GET  /api/state     {pinned, saved}
@@ -12,6 +13,8 @@ State lives in /data/state.json: {pinned: recipe | null, saved: [recipe, ...]}.
                                      the helper fetches links and reads files)
   POST /api/pin       {recipe} pin (and save) a recipe | {index} pin saved recipe N | {index: null} unpin
   POST /api/delete    {index}        remove a saved recipe (unpins it if it was showing)
+  POST /api/rate      {title, rating: love|ok|no, note}  rate a recipe after eating it | {title, skip: true} didn't make it
+  GET  /api/tastes    {ratings: [...]} newest first, read by CSA Recipes so its plans learn what the household likes
   GET  /pinned.json   {recipe: {...} | null}, polled by the display add-on
 """
 from __future__ import annotations
@@ -24,6 +27,7 @@ import logging
 import os
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +35,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 log = logging.getLogger("recipes")
 DEFAULTS = {"helper_url": "", "helper_token": "", "display_url": "", "csa_url": ""}
 MAX_SAVED = 30
+MAX_RATINGS = 200
+MAX_TO_RATE = 5
+RATINGS = ("love", "ok", "no")
 MAX_FILE = 15_000_000
 URL_ONLY = re.compile(r"^https?://\S+$", re.I)
 
@@ -108,7 +115,7 @@ def poke_display(opts: dict) -> None:
 class State:
     def __init__(self, path: str):
         self.path, self.lock = path, threading.Lock()
-        self.data = {"pinned": None, "saved": []}
+        self.data = {"pinned": None, "pinned_at": None, "saved": [], "ratings": [], "to_rate": []}
         if os.path.exists(path):
             try:
                 with open(path) as f:
@@ -132,6 +139,53 @@ class State:
 
 def save_recipe(d: dict, recipe: dict) -> None:
     d["saved"] = [recipe] + [r for r in d["saved"] if r["title"] != recipe["title"]][:MAX_SAVED - 1]
+
+
+def now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def age_hours(stamp: str) -> float:
+    try:
+        return (time.time() - time.mktime(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))) / 3600
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def set_pinned(d: dict, new: dict | None) -> None:
+    """Change what is on the display; the recipe that leaves it is queued to be rated."""
+    old = d.get("pinned")
+    if old and (not new or new["title"] != old["title"]):
+        d["to_rate"] = [old["title"]] + [t for t in d["to_rate"] if t != old["title"]][:MAX_TO_RATE - 1]
+    if not new or not old or new["title"] != old["title"]:
+        d["pinned_at"] = now() if new else None
+    d["pinned"] = new
+
+
+def key_ingredients(recipe: dict | None) -> list[str]:
+    return [i["item"] for i in (recipe or {}).get("ingredients", [])][:10]
+
+
+def rate(d: dict, req: dict) -> None:
+    title = str(req.get("title", "")).strip()
+    if not title:
+        raise UserError("Which recipe?")
+    rating = req.get("rating")
+    if not req.get("skip") and rating not in RATINGS:
+        raise UserError("Pick Loved it, Fine or Not again.")
+    asked = title in d["to_rate"]
+    d["to_rate"] = [t for t in d["to_rate"] if t != title]
+    if req.get("skip"):
+        return
+    recipe = next((r for r in d["saved"] if r["title"] == title), None) or (
+        d["pinned"] if d["pinned"] and d["pinned"]["title"] == title else None)
+    prev = next((r for r in d["ratings"] if r["title"] == title), None)
+    entry = {"title": title, "rating": rating, "note": str(req.get("note", "")).strip()[:300], "at": now(),
+             "times": (prev["times"] + (1 if asked or age_hours(prev["at"]) > 12 else 0)) if prev else 1,
+             "ingredients": key_ingredients(recipe) or (prev or {}).get("ingredients", [])}
+    if recipe and recipe.get("source"):
+        entry["source"] = recipe["source"]
+    d["ratings"] = [entry] + [r for r in d["ratings"] if r["title"] != title][:MAX_RATINGS - 1]
 
 
 PAGE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html")).read()
@@ -171,6 +225,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(ok)
         if path == "/api/state":
             return self._json(self.state.snapshot())
+        if path == "/api/tastes":
+            return self._json({"ratings": self.state.snapshot()["ratings"]})
         if path == "/pinned.json":
             return self._json({"recipe": self.state.snapshot()["pinned"]})
         self._send(404, b"not found", "text/plain")
@@ -206,7 +262,7 @@ class Handler(BaseHTTPRequestHandler):
                 def apply(d):
                     save_recipe(d, recipe)
                     if req.get("show"):
-                        d["pinned"] = recipe
+                        set_pinned(d, recipe)
                 result = self.state.update(apply)
                 if req.get("show"):
                     poke_display(self.opts)
@@ -229,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
                 def apply(d):
                     if new:
                         save_recipe(d, new)
-                    d["pinned"] = new
+                    set_pinned(d, new)
                 result = self.state.update(apply)
                 poke_display(self.opts)
                 return self._json(result)
@@ -243,12 +299,15 @@ class Handler(BaseHTTPRequestHandler):
                 def apply(d):
                     d["saved"].pop(idx)
                     if d["pinned"] and d["pinned"]["title"] == gone:
-                        d["pinned"] = None
+                        d["pinned"], d["pinned_at"] = None, None
+                    d["to_rate"] = [t for t in d["to_rate"] if t != gone]
                 was_pinned = (self.state.snapshot()["pinned"] or {}).get("title") == gone
                 result = self.state.update(apply)
                 if was_pinned:
                     poke_display(self.opts)
                 return self._json(result)
+            if path == "/api/rate":
+                return self._json(self.state.update(lambda d: rate(d, req)))
         except UserError as exc:
             return self._json({"error": str(exc)}, 400)
         except Exception as exc:

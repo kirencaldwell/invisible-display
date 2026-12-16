@@ -1,5 +1,5 @@
 name: Recipes
-version: "0.3.0"
+version: "0.4.0"
 slug: recipes
 description: Paste a recipe or a link, or upload a PDF or photo; Claude tidies it up for the e-ink display
 arch:
