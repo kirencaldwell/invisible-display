@@ -96,6 +96,34 @@ a photo of one. If it is long, look through it for the recipe; if it holds sever
 """ + FORMAT_RULES
 
 
+MAX_TASTES = 40
+TASTE_WORDS = {"love": "LOVED it", "ok": "it was fine", "no": "NOT AGAIN"}
+
+
+def taste_notes(tastes) -> str:
+    """The household's ratings of meals they cooked, as prompt text, so plans learn what they like."""
+    lines = []
+    for t in (tastes or [])[:MAX_TASTES]:
+        if not isinstance(t, dict) or t.get("rating") not in TASTE_WORDS or not str(t.get("title", "")).strip():
+            continue
+        line = f"- {str(t['title']).strip()[:120]}: {TASTE_WORDS[t['rating']]}"
+        times = t.get("times")
+        if isinstance(times, int) and times > 1:
+            line += f" (made {times} times)"
+        if str(t.get("note", "")).strip():
+            line += f'; their note: "{str(t["note"]).strip()[:300]}"'
+        ing = [str(i)[:60] for i in (t.get("ingredients") or [])[:8]]
+        if ing:
+            line += "; ingredients: " + ", ".join(ing)
+        lines.append(line)
+    if not lines:
+        return ""
+    return ("How this household rated meals they cooked recently (newest first). Learn their taste from it: lean towards "
+            "the cuisines, flavours, effort and techniques they loved, follow their notes, steer away from what they "
+            "marked NOT AGAIN (don't suggest those dishes or close variations), and don't simply repeat past dishes "
+            "(at most one loved dish may come back, adapted to this box):\n" + "\n".join(lines) + "\n")
+
+
 class HelperError(Exception):
     pass
 
@@ -127,9 +155,9 @@ def read_letter(image: bytes) -> list:
         return run_claude(LETTER_PROMPT.format(path=name), "Read", d)
 
 
-def recipes(items: list, count: int, notes: str, request: str = "") -> list:
+def recipes(items: list, count: int, notes: str, request: str = "", tastes=None) -> list:
     listing = ", ".join(f"{i.get('quantity', '')} {i['name']}".strip() for i in items)
-    notes = f"Dietary notes: {notes}.\n" if notes else ""
+    notes = (f"Dietary notes: {notes}.\n" if notes else "") + taste_notes(tastes)
     if request.strip():
         notes += f"The cook's request for this batch (follow it, e.g. cuisine, effort or style): {request.strip()[:500]}\n"
     with tempfile.TemporaryDirectory(prefix="csa-") as d:
@@ -343,7 +371,7 @@ def plan(req: dict) -> dict:
         extra += "Also already on hand (treat as available, do not put on the grocery list): " + "; ".join(req["have"]) + ".\n"
     if req.get("avoid"):
         extra += "The household does NOT want to buy or use: " + "; ".join(req["avoid"]) + ". Do not use these.\n"
-    notes = f"Dietary notes: {req['notes']}.\n" if req.get("notes") else ""
+    notes = (f"Dietary notes: {req['notes']}.\n" if req.get("notes") else "") + taste_notes(req.get("tastes"))
     if str(req.get("request", "")).strip():
         notes += f"The cook's request (follow it, e.g. cuisine, effort or style): {str(req['request']).strip()[:500]}\n"
     if req.get("keep"):
@@ -396,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, plan(json.loads(body)))
             if self.path == "/recipes":
                 req = json.loads(body)
-                return self._send(200, {"recipes": recipes(req["items"], int(req.get("count", 4)), req.get("notes", ""), req.get("request", ""))})
+                return self._send(200, {"recipes": recipes(req["items"], int(req.get("count", 4)), req.get("notes", ""), req.get("request", ""), req.get("tastes"))})
         except HelperError as exc:
             return self._send(502, {"error": str(exc)})
         except (ValueError, KeyError, TypeError) as exc:

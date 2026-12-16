@@ -2,7 +2,7 @@
 """CSA Recipes: photo of a CSA delivery letter -> ingredient list -> recipe ideas -> one sent to the Recipes add-on for the e-ink display.
 
 Reading the letter and writing recipes is done by Claude Code on the mini PC, through the CSA helper service
-(csa_helper/). State lives in /data/state.json.
+(csa_helper/). Plans take the household's ratings of meals they cooked (from the Recipes add-on) into account. State lives in /data/state.json.
 
   GET  /              web UI (works behind Home Assistant ingress: all links are relative)
   GET  /api/state     {items, recipes, pinned}   (pinned is read live from the Recipes add-on)
@@ -93,7 +93,8 @@ def clean_recipes(raw: list) -> list[dict]:
 
 def make_plan(opts: dict, st: dict, request: str, meals: int, revise: bool = False) -> dict:
     """Plan `meals` dinners plus a supplemental grocery list. With revise, rework around what the user has/removed."""
-    body = {"items": st["items"], "meals": meals, "notes": opts["dietary_notes"], "request": request}
+    body = {"items": st["items"], "meals": meals, "notes": opts["dietary_notes"], "request": request,
+            "tastes": tastes(opts)}
     if revise:
         body["have"] = [g["item"] for g in st["grocery"] if g.get("have")] + \
                        [x.strip() for x in st["on_hand"].split(",") if x.strip()]
@@ -163,6 +164,15 @@ def recipes_call(opts: dict, path: str, body: dict | None = None):
         raise UserError(f"The Recipes add-on said no: {msg or exc.code}") from exc
     except (urllib.error.URLError, TimeoutError) as exc:
         raise UserError("Couldn't reach the Recipes add-on. Is it installed and running?") from exc
+
+
+def tastes(opts: dict) -> list:
+    """How the household rated meals they cooked (kept by the Recipes add-on); best effort, so plans still work without it."""
+    try:
+        return recipes_call(opts, "/api/tastes").get("ratings", [])
+    except Exception as exc:
+        log.warning("Couldn't read ratings from the Recipes add-on: %s", exc)
+        return []
 
 
 def pinned_recipe(opts: dict):

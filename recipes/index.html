@@ -38,12 +38,24 @@
   .pinned { outline: 2px solid var(--green); outline-offset: 8px; border-radius: 4px; }
   .badge { display:inline-block; background: var(--green); color:#fff; border-radius: 8px; padding: 1px 8px; font-size: 12px; font-weight: 600; margin-left: 8px; vertical-align: middle; }
   .spin { display: inline-block; width: 14px; height: 14px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: s .8s linear infinite; vertical-align: -2px; margin-right: 8px; }
+  .rate { display: grid; gap: 8px; padding: 10px 0; }
+  .rate + .rate { border-top: 1px solid var(--line); }
+  .rate .row button { padding: 10px 14px; }
+  .rate input { font: inherit; width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); }
+  .verdict { font-size: 14px; margin: 0 0 8px; }
+  .verdict i { color: var(--muted); }
   @keyframes s { to { transform: rotate(360deg); } }
 </style>
 </head>
 <body>
 <main>
   <header><h1>👩‍🍳 Recipes</h1><div class="muted">Put a recipe on the e-ink display.</div></header>
+
+  <section class="card" id="rateCard" hidden>
+    <h2>How was it?</h2>
+    <div class="muted" style="margin-bottom:4px">Your ratings teach CSA Recipes what you like.</div>
+    <div id="toRate"></div>
+  </section>
 
   <section class="card" id="pinbar" hidden></section>
 
@@ -72,7 +84,9 @@
 <script>
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-let S = { pinned: null, saved: [] };
+let S = { pinned: null, saved: [], ratings: [], to_rate: [] };
+const FACES = { love: "😋 Loved it", ok: "🙂 Fine", no: "👎 Not again" };
+let rating = null;   // {title, where: "pin" | "saved"}: the rate box that is open
 let picked = null;   // {name, file: base64}
 const isLink = t => /^https?:\/\/\S+$/i.test(t.trim());
 
@@ -94,9 +108,26 @@ async function run(msg, fn) {
   render();
 }
 const isPinned = r => S.pinned && S.pinned.title === r.title;
+const ratingOf = t => (S.ratings || []).find(x => x.title === t);
+function rateBox(title, canSkip) {
+  const prev = ratingOf(title);
+  return `<div class="rate" data-title="${esc(title)}">
+    ${canSkip ? `<b>${esc(title)}</b>` : ""}
+    <div class="row">${Object.entries(FACES).map(([k, v]) =>
+      `<button class="${prev && prev.rating === k ? "" : "secondary"}" data-rate="${k}">${v}</button>`).join("")}
+      ${canSkip ? `<button class="plain" data-skip>Didn't make it</button>` : `<button class="plain" data-close>Cancel</button>`}</div>
+    <input placeholder="Optional note: too spicy, kids loved it, more garlic next time…" value="${esc(prev ? prev.note : "")}" maxlength="300">
+  </div>`;
+}
+function verdict(t) {
+  const v = ratingOf(t);
+  if (!v) return "";
+  return `<div class="verdict">${FACES[v.rating]}${v.times > 1 ? ` · made ${v.times}×` : ""}${v.note ? ` · <i>${esc(v.note)}</i>` : ""}</div>`;
+}
 function card(r, n) {
   return `<div class="recipe ${isPinned(r) ? "pinned" : ""}">
     <h3>${esc(r.title)}${isPinned(r) ? '<span class="badge">On display</span>' : ""}</h3>
+    ${verdict(r.title)}
     <div class="meta">${[r.servings && (/^[\d\s\-–\/]+$/.test(String(r.servings)) ? r.servings + " servings" : r.servings), r.minutes && r.minutes + " min"].filter(Boolean).join(" · ")}</div>
     ${r.source ? `<div class="src">From ${/^https?:\/\//i.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener">${esc(r.source.replace(/^https?:\/\/(www\.)?/i, ""))}</a>` : esc(r.source)}</div>` : ""}
     <details><summary>Ingredients &amp; steps</summary>
@@ -105,7 +136,9 @@ function card(r, n) {
     <div class="row">${isPinned(r)
       ? `<button class="secondary" data-unpin>Remove from display</button>`
       : `<button data-pin="${n}">Show on display</button>`}
+      <button class="plain" data-ratefor="${esc(r.title)}" data-where="saved">${ratingOf(r.title) ? "Change rating" : "Rate"}</button>
       <button class="plain" data-del="${n}">Delete</button></div>
+    ${rating && rating.where === "saved" && rating.title === r.title ? rateBox(r.title, false) : ""}
   </div>`;
 }
 function render() {
@@ -113,7 +146,13 @@ function render() {
   $("saved").innerHTML = S.saved.map(card).join("");
   $("pinbar").hidden = !S.pinned;
   if (S.pinned) $("pinbar").innerHTML = `<h2>On the e-ink display</h2><b>${esc(S.pinned.title)}</b>
-    <div class="row" style="margin-top:10px"><button class="secondary" data-unpin>Remove from display</button></div>`;
+    ${verdict(S.pinned.title)}
+    <div class="row" style="margin-top:10px"><button class="secondary" data-unpin>Remove from display</button>
+      <button class="plain" data-ratefor="${esc(S.pinned.title)}" data-where="pin">${ratingOf(S.pinned.title) ? "Change rating" : "Ate it? Rate it"}</button></div>
+    ${rating && rating.where === "pin" && rating.title === S.pinned.title ? rateBox(S.pinned.title, false) : ""}`;
+  const asks = S.to_rate || [];
+  $("rateCard").hidden = !asks.length;
+  $("toRate").innerHTML = asks.map(t => rateBox(t, true)).join("");
 }
 function showPicked() {
   $("chosen").hidden = !picked;
@@ -148,6 +187,13 @@ document.addEventListener("click", e => {
   const t = e.target;
   if (t.dataset.pin !== undefined) run("Sending to the display…", () => api("api/pin", { index: Number(t.dataset.pin) }));
   if (t.dataset.unpin !== undefined) run("Removing…", () => api("api/pin", { index: null }));
+  if (t.dataset.ratefor !== undefined) { const w = { title: t.dataset.ratefor, where: t.dataset.where };
+    rating = rating && rating.title === w.title && rating.where === w.where ? null : w; render(); }
+  if (t.dataset.close !== undefined) { rating = null; render(); }
+  const box = t.closest(".rate");
+  if (box && t.dataset.rate) run("Saving…", () => api("api/rate",
+    { title: box.dataset.title, rating: t.dataset.rate, note: box.querySelector("input").value }).then(s => { rating = null; return s; }));
+  if (box && t.dataset.skip !== undefined) run("Saving…", () => api("api/rate", { title: box.dataset.title, skip: true }));
   if (t.dataset.del !== undefined && confirm("Delete this saved recipe?")) run("Deleting…", () => api("api/delete", { index: Number(t.dataset.del) }));
 });
 api("api/state").then(s => { S = s; render(); }).catch(() => {});
