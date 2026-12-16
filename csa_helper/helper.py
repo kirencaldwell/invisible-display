@@ -41,6 +41,11 @@ CLAUDE = shutil.which("claude") or os.path.expanduser("~/.local/bin/claude")
 TIMEOUT = 240
 lock = threading.Lock()          # one Claude run at a time
 
+KINDS = ("main", "soup", "salad", "side", "breakfast", "snack", "dessert", "baking", "drink", "sauce")
+KIND_RULE = ('"kind" is exactly one of: main (a main dish), soup (soups, stews, chili), salad (salads, including main-dish '
+             'salads), side, breakfast, snack (snacks and appetizers), dessert, baking (breads and savoury baking), drink, '
+             'sauce (sauces, dressings, condiments, spice mixes).')
+
 LETTER_PROMPT = """Read the image file {path}. It is a photo of the letter that came with a CSA (community supported
 agriculture) produce box. List every item that was included in this delivery. Ignore farm news, recipes, prices, dates
 and addresses. Reply with ONLY a JSON array and no other text; each element is {{"name": "...", "quantity": "..."}} where
@@ -52,10 +57,10 @@ Suggest {n} different dinner recipes that make good use of these ingredients (ea
 across the set, cover as many as possible). Recipes may also use ordinary pantry items or other groceries not in the box.
 {notes}Each recipe must be short enough to read on a small e-ink screen: at most 10 ingredients and 8 steps, one sentence per step.
 Reply with ONLY a JSON array and no other text, each element:
-{{"title": "...", "servings": 4, "minutes": 35,
+{{"title": "...", "kind": "main", "servings": 4, "minutes": 35,
   "ingredients": [{{"item": "2 delicata squash", "from_box": true}}, {{"item": "1 tbsp olive oil", "from_box": false}}],
   "steps": ["...", "..."]}}
-Set from_box true only for ingredients that come from the CSA box list above."""
+Set from_box true only for ingredients that come from the CSA box list above. """ + KIND_RULE
 
 
 PLAN_PROMPT = """A household got a CSA box containing: {items}.
@@ -66,11 +71,11 @@ and other groceries.
 Then write the supplemental grocery list: everything the recipes need that is NOT from the box and NOT already on hand,
 merged across recipes with combined quantities. Leave out basic staples (salt, pepper, cooking oil, water).
 Reply with ONLY a JSON object and no other text:
-{{"recipes": [{{"title": "...", "servings": 4, "minutes": 35,
+{{"recipes": [{{"title": "...", "kind": "main", "servings": 4, "minutes": 35,
    "ingredients": [{{"item": "2 delicata squash", "from_box": true}}, {{"item": "1 tbsp olive oil", "from_box": false}}],
    "steps": ["...", "..."]}}],
   "grocery": [{{"item": "2 lb chicken thighs", "for": ["<recipe title>"]}}]}}
-Set from_box true only for ingredients that come from the CSA box list."""
+Set from_box true only for ingredients that come from the CSA box list. """ + KIND_RULE
 
 
 FORMAT_RULES = """Extract ONE recipe: if there is an original and an adjusted or scaled version, use the adjusted one.
@@ -78,10 +83,11 @@ Keep the amounts exactly as written, don't invent anything, and fix obvious form
 Make it short enough for a small e-ink screen: at most 10 ingredients (merge optional garnishes into one line) and at most
 8 steps, one sentence each, keeping important times and temperatures. Use plain ASCII fractions like 1/2 and ranges like 2-3.
 {box}Reply with ONLY a JSON object and no other text:
-{{"title": "...", "servings": 4, "minutes": 35,
+{{"title": "...", "kind": "main", "servings": 4, "minutes": 35,
   "ingredients": [{{"item": "2 tbsp butter", "from_box": false}}],
   "steps": ["...", "..."]}}
 (servings may be text like "3-4"; minutes is total time as a number, estimate it if not stated.)
+""" + KIND_RULE.replace("{", "{{").replace("}", "}}") + """
 If there is no recipe at all, reply with {{}}."""
 
 FORMAT_PROMPT = """Below is a recipe someone copied from a web page or chat. It may contain junk (menus, ads, tips,
@@ -122,6 +128,22 @@ def taste_notes(tastes) -> str:
             "the cuisines, flavours, effort and techniques they loved, follow their notes, steer away from what they "
             "marked NOT AGAIN (don't suggest those dishes or close variations), and don't simply repeat past dishes "
             "(at most one loved dish may come back, adapted to this box):\n" + "\n".join(lines) + "\n")
+
+
+CLASSIFY_PROMPT = """Classify each recipe below by the kind of dish it is. """ + KIND_RULE + """
+Reply with ONLY a JSON array of the kinds, one per recipe, in the same order, e.g. ["main", "dessert"].
+
+{listing}"""
+
+
+def classify(req: dict) -> dict:
+    items = req["recipes"][:60]
+    listing = "\n".join(f"{n + 1}. {str(r.get('title', ''))[:120]} (ingredients: "
+                        f"{', '.join(str(i)[:60] for i in (r.get('ingredients') or [])[:10])})"
+                        for n, r in enumerate(items))
+    with tempfile.TemporaryDirectory(prefix="csa-") as d:
+        out = run_claude(CLASSIFY_PROMPT.format(listing=listing), "", d)
+    return {"kinds": [k if k in KINDS else None for k in (list(out) + [None] * len(items))[:len(items)]]}
 
 
 class HelperError(Exception):
@@ -420,6 +442,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"items": read_letter(body)})
             if self.path == "/format":
                 return self._send(200, format_recipe(json.loads(body)))
+            if self.path == "/classify":
+                return self._send(200, classify(json.loads(body)))
             if self.path == "/plan":
                 return self._send(200, plan(json.loads(body)))
             if self.path == "/recipes":

@@ -44,6 +44,12 @@
   .rate input { font: inherit; width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); }
   .verdict { font-size: 14px; margin: 0 0 8px; }
   .verdict i { color: var(--muted); }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+  .chips button { padding: 6px 12px; border-radius: 999px; font-size: 14px; font-weight: 500; }
+  .group { margin: 18px 0 4px; font-size: 15px; color: var(--muted); font-weight: 600; }
+  .group:first-child { margin-top: 4px; }
+  .group + .recipe { border-top: 0; padding-top: 4px; }
+  select.kind { font: inherit; font-size: 13px; color: var(--muted); background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 2px 4px; margin-left: 6px; }
   @keyframes s { to { transform: rotate(360deg); } }
 </style>
 </head>
@@ -78,6 +84,7 @@
 
   <section class="card" id="savedCard" hidden>
     <h2>Saved recipes</h2>
+    <div class="chips" id="chips"></div>
     <div id="saved"></div>
   </section>
 </main>
@@ -86,6 +93,9 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 let S = { pinned: null, saved: [], ratings: [], to_rate: [] };
 const FACES = { love: "😋 Loved it", ok: "🙂 Fine", no: "👎 Not again" };
+const KINDS = { main: "🍽️ Mains", soup: "🍲 Soups & stews", salad: "🥗 Salads", side: "🥕 Sides", breakfast: "🍳 Breakfast",
+  snack: "🧀 Snacks & starters", dessert: "🍰 Desserts", baking: "🍞 Baking & bread", drink: "🍹 Drinks", sauce: "🫙 Sauces & dressings" };
+let filter = "all";
 let rating = null;   // {title, where: "pin" | "saved"}: the rate box that is open
 let picked = null;   // {name, file: base64}
 const isLink = t => /^https?:\/\/\S+$/i.test(t.trim());
@@ -128,7 +138,9 @@ function card(r, n) {
   return `<div class="recipe ${isPinned(r) ? "pinned" : ""}">
     <h3>${esc(r.title)}${isPinned(r) ? '<span class="badge">On display</span>' : ""}</h3>
     ${verdict(r.title)}
-    <div class="meta">${[r.servings && (/^[\d\s\-–\/]+$/.test(String(r.servings)) ? r.servings + " servings" : r.servings), r.minutes && r.minutes + " min"].filter(Boolean).join(" · ")}</div>
+    <div class="meta"><select class="kind" data-kindfor="${esc(r.title)}" title="Kind of dish">${r.kind in KINDS ? "" : '<option value="">Not sorted yet</option>'}${
+      Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${r.kind === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+    ${[r.servings && (/^[\d\s\-–\/]+$/.test(String(r.servings)) ? r.servings + " servings" : r.servings), r.minutes && r.minutes + " min"].filter(Boolean).map(x => " · " + x).join("")}</div>
     ${r.source ? `<div class="src">From ${/^https?:\/\//i.test(r.source) ? `<a href="${esc(r.source)}" target="_blank" rel="noopener">${esc(r.source.replace(/^https?:\/\/(www\.)?/i, ""))}</a>` : esc(r.source)}</div>` : ""}
     <details><summary>Ingredients &amp; steps</summary>
       <ul>${r.ingredients.map(i => `<li class="${i.from_box ? "box" : ""}">${esc(i.item)}</li>`).join("")}</ul>
@@ -143,7 +155,17 @@ function card(r, n) {
 }
 function render() {
   $("savedCard").hidden = !S.saved.length;
-  $("saved").innerHTML = S.saved.map(card).join("");
+  const kindOf = r => r.kind in KINDS ? r.kind : "";
+  const counts = {};
+  S.saved.forEach(r => counts[kindOf(r)] = (counts[kindOf(r)] || 0) + 1);
+  if (filter !== "all" && !counts[filter]) filter = "all";
+  const order = [...Object.keys(KINDS), ""].filter(k => counts[k]);
+  const label = k => k ? KINDS[k] : "Not sorted yet";
+  $("chips").innerHTML = order.length > 1 ? [["all", `All ${S.saved.length}`], ...order.map(k => [k || "none", `${label(k)} ${counts[k]}`])]
+    .map(([k, v]) => `<button class="${filter === k ? "" : "secondary"}" data-filter="${k}">${esc(v)}</button>`).join("") : "";
+  $("saved").innerHTML = order.filter(k => filter === "all" || filter === (k || "none")).map(k =>
+    `${order.length > 1 ? `<div class="group">${esc(label(k))}</div>` : ""}` +
+    S.saved.map((r, n) => [r, n]).filter(([r]) => kindOf(r) === k).map(([r, n]) => card(r, n)).join("")).join("");
   $("pinbar").hidden = !S.pinned;
   if (S.pinned) $("pinbar").innerHTML = `<h2>On the e-ink display</h2><b>${esc(S.pinned.title)}</b>
     ${verdict(S.pinned.title)}
@@ -187,6 +209,7 @@ document.addEventListener("click", e => {
   const t = e.target;
   if (t.dataset.pin !== undefined) run("Sending to the display…", () => api("api/pin", { index: Number(t.dataset.pin) }));
   if (t.dataset.unpin !== undefined) run("Removing…", () => api("api/pin", { index: null }));
+  if (t.dataset.filter !== undefined) { filter = t.dataset.filter; render(); }
   if (t.dataset.ratefor !== undefined) { const w = { title: t.dataset.ratefor, where: t.dataset.where };
     rating = rating && rating.title === w.title && rating.where === w.where ? null : w; render(); }
   if (t.dataset.close !== undefined) { rating = null; render(); }
@@ -195,6 +218,10 @@ document.addEventListener("click", e => {
     { title: box.dataset.title, rating: t.dataset.rate, note: box.querySelector("input").value }).then(s => { rating = null; return s; }));
   if (box && t.dataset.skip !== undefined) run("Saving…", () => api("api/rate", { title: box.dataset.title, skip: true }));
   if (t.dataset.del !== undefined && confirm("Delete this saved recipe?")) run("Deleting…", () => api("api/delete", { index: Number(t.dataset.del) }));
+});
+document.addEventListener("change", e => {
+  const t = e.target;
+  if (t.dataset.kindfor !== undefined && t.value) run("Saving…", () => api("api/kind", { title: t.dataset.kindfor, kind: t.value }));
 });
 api("api/state").then(s => { S = s; render(); }).catch(() => {});
 </script>
