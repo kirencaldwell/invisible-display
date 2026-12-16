@@ -83,7 +83,7 @@ def clean_recipes(raw: list) -> list[dict]:
     for r in raw:
         try:
             out.append({
-                "title": str(r["title"]).strip(), "servings": r.get("servings"), "minutes": r.get("minutes"),
+                "title": str(r["title"]).strip(), "kind": str(r.get("kind") or "main"), "servings": r.get("servings"), "minutes": r.get("minutes"),
                 "ingredients": [{"item": str(i["item"]).strip(), "from_box": bool(i.get("from_box"))} for i in r["ingredients"]],
                 "steps": [str(s).strip() for s in r["steps"]]})
         except (KeyError, TypeError):

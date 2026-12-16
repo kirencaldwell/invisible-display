@@ -4,7 +4,8 @@
 Paste a messy recipe, a link to one, or upload a PDF or photo of one -> Claude (on the mini PC, through the CSA helper service) formats it -> pin it to the display.
 Other add-ons (CSA Recipes) send their recipes here to be pinned, so there is one place that says what's on screen.
 State lives in /data/state.json: {pinned, pinned_at, saved: [recipe, ...], ratings: [...], to_rate: [title, ...]}.
-When a recipe leaves the display (another one is pinned, or it is removed) it is queued to ask "How was it?".
+Each recipe has a kind (see KINDS) for grouping; recipes saved before kinds existed are sorted by Claude in the
+background (helper /classify). When a recipe leaves the display (another one is pinned, or it is removed) it is queued to ask "How was it?".
 
   GET  /              web UI (relative links, works behind Home Assistant ingress)
   GET  /api/state     {pinned, saved}
@@ -14,6 +15,7 @@ When a recipe leaves the display (another one is pinned, or it is removed) it is
   POST /api/pin       {recipe} pin (and save) a recipe | {index} pin saved recipe N | {index: null} unpin
   POST /api/delete    {index}        remove a saved recipe (unpins it if it was showing)
   POST /api/rate      {title, rating: love|ok|no, note}  rate a recipe after eating it | {title, skip: true} didn't make it
+  POST /api/kind      {title, kind}  set what kind of dish a recipe is (main, soup, dessert, ...)
   GET  /api/tastes    {ratings: [...]} newest first, read by CSA Recipes so its plans learn what the household likes
   GET  /pinned.json   {recipe: {...} | null}, polled by the display add-on
 """
@@ -38,6 +40,7 @@ MAX_SAVED = 30
 MAX_RATINGS = 200
 MAX_TO_RATE = 5
 RATINGS = ("love", "ok", "no")
+KINDS = ("main", "soup", "salad", "side", "breakfast", "snack", "dessert", "baking", "drink", "sauce")
 MAX_FILE = 15_000_000
 URL_ONLY = re.compile(r"^https?://\S+$", re.I)
 
@@ -82,6 +85,8 @@ def clean_recipe(r: dict) -> dict | None:
                "steps": [str(s).strip() for s in r["steps"]]}
         if r.get("source"):
             rec["source"] = str(r["source"]).strip()[:500]
+        if str(r.get("kind", "")).strip().lower() in KINDS:
+            rec["kind"] = str(r["kind"]).strip().lower()
     except (KeyError, TypeError):
         return None
     return rec if rec["title"] and rec["ingredients"] and rec["steps"] else None
@@ -139,6 +144,32 @@ class State:
 
 def save_recipe(d: dict, recipe: dict) -> None:
     d["saved"] = [recipe] + [r for r in d["saved"] if r["title"] != recipe["title"]][:MAX_SAVED - 1]
+
+
+def set_kind(d: dict, title: str, kind: str) -> None:
+    for r in d["saved"] + ([d["pinned"]] if d["pinned"] else []):
+        if r["title"] == title:
+            r["kind"] = kind
+
+
+def classify_missing(opts: dict, state: "State") -> None:
+    """Ask Claude (through the helper) to sort saved recipes that have no kind yet. Runs in the background."""
+    todo = [r for r in state.snapshot()["saved"] if r.get("kind") not in KINDS]
+    if not todo or not opts["helper_url"] or not opts["helper_token"]:
+        return
+    try:
+        body = {"recipes": [{"title": r["title"], "ingredients": key_ingredients(r)} for r in todo]}
+        kinds = helper(opts, "/classify", json.dumps(body).encode(), "application/json")["kinds"]
+    except Exception as exc:
+        log.warning("Couldn't sort recipes by kind (will retry on next start or new recipe): %s", exc)
+        return
+
+    def apply(d):
+        for r, k in zip(todo, kinds):
+            if k in KINDS and not any(x.get("kind") in KINDS for x in d["saved"] if x["title"] == r["title"]):
+                set_kind(d, r["title"], k)
+    state.update(apply)
+    log.info("Sorted %d recipes by kind", sum(k in KINDS for k in kinds))
 
 
 def now() -> str:
@@ -209,6 +240,10 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code: int = 200):
         self._send(code, json.dumps(obj).encode())
 
+    def _classify_later(self) -> None:
+        if any(r.get("kind") not in KINDS for r in self.state.snapshot()["saved"]):
+            threading.Thread(target=classify_missing, args=(self.opts, self.state), daemon=True).start()
+
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
@@ -258,6 +293,7 @@ class Handler(BaseHTTPRequestHandler):
                 recipe = clean_recipe(out["recipe"])
                 if not recipe:
                     raise UserError("Couldn't find a recipe in that text.")
+                recipe.setdefault("kind", "main")
 
                 def apply(d):
                     save_recipe(d, recipe)
@@ -266,6 +302,7 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.state.update(apply)
                 if req.get("show"):
                     poke_display(self.opts)
+                self._classify_later()
                 return self._json(result)
             if path == "/api/pin":
                 if isinstance(req.get("recipe"), dict):
@@ -288,6 +325,7 @@ class Handler(BaseHTTPRequestHandler):
                     set_pinned(d, new)
                 result = self.state.update(apply)
                 poke_display(self.opts)
+                self._classify_later()
                 return self._json(result)
             if path == "/api/delete":
                 idx = req.get("index")
@@ -306,6 +344,10 @@ class Handler(BaseHTTPRequestHandler):
                 if was_pinned:
                     poke_display(self.opts)
                 return self._json(result)
+            if path == "/api/kind":
+                if req.get("kind") not in KINDS:
+                    raise UserError("Unknown kind of dish.")
+                return self._json(self.state.update(lambda d: set_kind(d, str(req.get("title", "")), req["kind"])))
             if path == "/api/rate":
                 return self._json(self.state.update(lambda d: rate(d, req)))
         except UserError as exc:
@@ -326,6 +368,7 @@ def main() -> None:
     os.makedirs(args.data, exist_ok=True)
     Handler.opts = load_options(args.options)
     Handler.state = State(os.path.join(args.data, "state.json"))
+    threading.Thread(target=classify_missing, args=(Handler.opts, Handler.state), daemon=True).start()
     log.info("Serving on port %d (helper token %s)", args.port, "set" if Handler.opts["helper_token"] else "NOT set")
     ThreadingHTTPServer(("0.0.0.0", args.port), Handler).serve_forever()
 
