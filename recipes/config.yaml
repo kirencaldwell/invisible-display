@@ -1,5 +1,5 @@
 name: Recipes
-version: "0.5.0"
+version: "0.6.0"
 slug: recipes
 description: Paste a recipe or a link, or upload a PDF or photo; Claude tidies it up for the e-ink display
 arch:
@@ -8,6 +8,7 @@ arch:
 startup: application
 boot: auto
 init: false
+homeassistant_api: true
 ingress: true
 ingress_port: 8080
 panel_icon: mdi:chef-hat
@@ -22,8 +23,10 @@ options:
   helper_token: ""
   display_url: http://abd13010-invisible-display:8080
   csa_url: http://abd13010-csa-recipes:8080
+  calendar_entity: ""
 schema:
   helper_url: str
   helper_token: password
   display_url: str?
   csa_url: str?
+  calendar_entity: str?

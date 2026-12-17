@@ -5,7 +5,9 @@ Paste a messy recipe, a link to one, or upload a PDF or photo of one -> Claude (
 Other add-ons (CSA Recipes) send their recipes here to be pinned, so there is one place that says what's on screen.
 State lives in /data/state.json: {pinned, pinned_at, saved: [recipe, ...], ratings: [...], to_rate: [title, ...]}.
 Each recipe has a kind (see KINDS) for grouping; recipes saved before kinds existed are sorted by Claude in the
-background (helper /classify). When a recipe leaves the display (another one is pinned, or it is removed) it is queued to ask "How was it?".
+background (helper /classify). A recipe can carry a planned date (planned, with cal_uid/cal_entity of its calendar
+event); once that date has passed the date is cleared (the event stays) and the recipe is asked about under
+"How was it?". When a recipe leaves the display (another one is pinned, or it is removed) it is queued to ask "How was it?".
 
   GET  /              web UI (relative links, works behind Home Assistant ingress)
   GET  /api/state     {pinned, saved}
@@ -16,6 +18,8 @@ background (helper /classify). When a recipe leaves the display (another one is 
   POST /api/delete    {index}        remove a saved recipe (unpins it if it was showing)
   POST /api/rate      {title, rating: love|ok|no, note}  rate a recipe after eating it | {title, skip: true} didn't make it
   POST /api/kind      {title, kind}  set what kind of dish a recipe is (main, soup, dessert, ...)
+  POST /api/plan      {title, date: "YYYY-MM-DD" | null}  plan when to make a recipe (adds it to calendar_entity, if
+                                     set) or clear the plan (removes the calendar event)
   GET  /api/tastes    {ratings: [...]} newest first, read by CSA Recipes so its plans learn what the household likes
   GET  /pinned.json   {recipe: {...} | null}, polled by the display add-on
 """
@@ -30,12 +34,22 @@ import os
 import re
 import threading
 import time
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+try:
+    import websocket          # py3-websocket-client, for deleting calendar events
+except ImportError:           # local runs without it can still do everything else
+    websocket = None
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 log = logging.getLogger("recipes")
-DEFAULTS = {"helper_url": "", "helper_token": "", "display_url": "", "csa_url": ""}
+DEFAULTS = {"helper_url": "", "helper_token": "", "display_url": "", "csa_url": "", "calendar_entity": ""}
+HA_URL = "http://supervisor/core" if os.environ.get("SUPERVISOR_TOKEN") else os.environ.get("HA_URL", "").rstrip("/")
+HA_TOKEN = os.environ.get("SUPERVISOR_TOKEN") or os.environ.get("HA_TOKEN", "")
+PLAN_KEYS = ("planned", "cal_uid", "cal_entity")
 MAX_SAVED = 30
 MAX_RATINGS = 200
 MAX_TO_RATE = 5
@@ -143,6 +157,11 @@ class State:
 
 
 def save_recipe(d: dict, recipe: dict) -> None:
+    old = next((r for r in d["saved"] if r["title"] == recipe["title"]), None)
+    if old:                                   # keep what we know about it: its plan, and its kind if the new copy has none
+        recipe = {**{k: old[k] for k in PLAN_KEYS if k in old}, **recipe}
+        if "kind" not in recipe and "kind" in old:
+            recipe["kind"] = old["kind"]
     d["saved"] = [recipe] + [r for r in d["saved"] if r["title"] != recipe["title"]][:MAX_SAVED - 1]
 
 
@@ -170,6 +189,138 @@ def classify_missing(opts: dict, state: "State") -> None:
                 set_kind(d, r["title"], k)
     state.update(apply)
     log.info("Sorted %d recipes by kind", sum(k in KINDS for k in kinds))
+
+
+# ---- calendar ---------------------------------------------------------------------------------------------------
+
+_tz = None
+
+
+def local_tz():
+    """Home Assistant's time zone, so "has the date passed" matches the house, not the container."""
+    global _tz
+    if _tz is None:
+        try:
+            _tz = ZoneInfo(ha("/api/config")["time_zone"])
+        except Exception:
+            return None                       # try again next time; fall back to the container's clock
+    return _tz
+
+
+def today() -> date:
+    return datetime.now(local_tz()).date()
+
+
+def ha(path: str, body: dict | None = None):
+    if not HA_TOKEN:
+        raise UserError("This add-on can't reach Home Assistant (no API token).")
+    req = urllib.request.Request(HA_URL + path, data=None if body is None else json.dumps(body).encode(), headers={
+        "Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as exc:
+        raise UserError(f"Home Assistant said no ({exc.code}): {exc.read().decode('utf-8', 'replace')[:200]}") from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise UserError("Couldn't reach Home Assistant.") from exc
+
+
+def ha_ws(msg: dict) -> None:
+    if websocket is None:
+        raise UserError("Can't remove calendar events here (no websocket library).")
+    url = HA_URL.replace("http", "ws", 1) + ("/websocket" if os.environ.get("SUPERVISOR_TOKEN") else "/api/websocket")
+    ws = websocket.create_connection(url, timeout=20)
+    try:
+        ws.recv()
+        ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
+        if json.loads(ws.recv()).get("type") != "auth_ok":
+            raise UserError("Home Assistant refused this add-on's token.")
+        ws.send(json.dumps({"id": 1, **msg}))
+        while True:
+            out = json.loads(ws.recv())
+            if out.get("id") == 1:
+                break
+    finally:
+        ws.close()
+    if not out.get("success"):
+        raise UserError(f"Home Assistant couldn't do that: {out.get('error', {}).get('message', out)}")
+
+
+def event_summary(recipe: dict) -> str:
+    return f"🍽️ {recipe['title']}"
+
+
+def event_description(recipe: dict) -> str:
+    lines = ["Ingredients:"] + [f"- {i['item']}" for i in recipe["ingredients"]]
+    lines += ["", "Steps:"] + [f"{n}. {s}" for n, s in enumerate(recipe["steps"], 1)]
+    if recipe.get("source"):
+        lines += ["", f"From {recipe['source']}"]
+    return "\n".join(lines)
+
+
+def cal_add(entity: str, recipe: dict, day: date) -> str | None:
+    """Add an all-day event; returns its uid (looked up afterwards, the service doesn't return it) or None."""
+    nxt = day + timedelta(days=1)
+    ha("/api/services/calendar/create_event", {"entity_id": entity, "summary": event_summary(recipe),
+                                               "description": event_description(recipe),
+                                               "start_date": day.isoformat(), "end_date": nxt.isoformat()})
+    for attempt in range(3):
+        try:
+            events = ha(f"/api/calendars/{entity}?start={day.isoformat()}T00:00:00&end={nxt.isoformat()}T00:00:00")
+            uid = next((e.get("uid") for e in events if e.get("summary") == event_summary(recipe) and e.get("uid")), None)
+            if uid:
+                return uid
+        except UserError:
+            pass
+        time.sleep(1 + attempt)
+    log.warning("Added %s to %s but couldn't find its event id; it can't be removed automatically", recipe["title"], entity)
+    return None
+
+
+def cal_remove(entity: str | None, uid: str | None) -> None:
+    if entity and uid:
+        ha_ws({"type": "calendar/event/delete", "entity_id": entity, "uid": uid})
+
+
+def recipe_copies(d: dict, title: str) -> list[dict]:
+    return [r for r in d["saved"] + ([d["pinned"]] if d["pinned"] else []) if r["title"] == title]
+
+
+def set_plan(d: dict, title: str, plan: dict) -> None:
+    for r in recipe_copies(d, title):
+        for k in PLAN_KEYS:
+            r.pop(k, None)
+        r.update(plan)
+
+
+def expire_plans(d: dict) -> bool:
+    """Clear planned dates that have passed (the calendar event stays) and ask how the meal was."""
+    day, changed = today().isoformat(), False
+    for r in d["saved"] + ([d["pinned"]] if d["pinned"] else []):
+        when = r.get("planned")
+        if when and when < day:
+            for k in PLAN_KEYS:
+                r.pop(k, None)
+            changed = True
+            rated = next((x for x in d["ratings"] if x["title"] == r["title"]), None)
+            if not (rated and rated["at"][:10] >= when) and r["title"] not in d["to_rate"]:
+                d["to_rate"] = ([r["title"]] + d["to_rate"])[:MAX_TO_RATE]
+    return changed
+
+
+def has_expired(snap: dict) -> bool:
+    day = today().isoformat()
+    return any(r.get("planned") and r["planned"] < day for r in snap["saved"])
+
+
+def expire_loop(state: "State") -> None:
+    while True:
+        try:
+            if has_expired(state.snapshot()):
+                state.update(expire_plans)
+        except Exception:
+            log.exception("Couldn't clear past dates")
+        time.sleep(1800)
 
 
 def now() -> str:
@@ -238,11 +389,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, obj, code: int = 200):
+        if isinstance(obj, dict) and "saved" in obj:
+            obj = self._with_cal(obj)
         self._send(code, json.dumps(obj).encode())
 
     def _classify_later(self) -> None:
         if any(r.get("kind") not in KINDS for r in self.state.snapshot()["saved"]):
             threading.Thread(target=classify_missing, args=(self.opts, self.state), daemon=True).start()
+
+    def _with_cal(self, snap: dict) -> dict:
+        return {**snap, "calendar": self.opts["calendar_entity"], "today": today().isoformat()}
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -259,7 +415,10 @@ class Handler(BaseHTTPRequestHandler):
                     ok[name] = False
             return self._json(ok)
         if path == "/api/state":
-            return self._json(self.state.snapshot())
+            snap = self.state.snapshot()
+            if has_expired(snap):
+                snap = self.state.update(expire_plans)
+            return self._json(snap)
         if path == "/api/tastes":
             return self._json({"ratings": self.state.snapshot()["ratings"]})
         if path == "/pinned.json":
@@ -298,7 +457,7 @@ class Handler(BaseHTTPRequestHandler):
                 def apply(d):
                     save_recipe(d, recipe)
                     if req.get("show"):
-                        set_pinned(d, recipe)
+                        set_pinned(d, d["saved"][0])
                 result = self.state.update(apply)
                 if req.get("show"):
                     poke_display(self.opts)
@@ -322,7 +481,7 @@ class Handler(BaseHTTPRequestHandler):
                 def apply(d):
                     if new:
                         save_recipe(d, new)
-                    set_pinned(d, new)
+                    set_pinned(d, d["saved"][0] if new else None)
                 result = self.state.update(apply)
                 poke_display(self.opts)
                 self._classify_later()
@@ -333,6 +492,11 @@ class Handler(BaseHTTPRequestHandler):
                 if not (isinstance(idx, int) and 0 <= idx < len(saved)):
                     raise UserError("No such recipe.")
                 gone = saved[idx]["title"]
+                if saved[idx].get("planned"):
+                    try:
+                        cal_remove(saved[idx].get("cal_entity"), saved[idx].get("cal_uid"))
+                    except UserError as exc:
+                        log.warning("Couldn't remove the calendar event for %s: %s", gone, exc)
 
                 def apply(d):
                     d["saved"].pop(idx)
@@ -344,6 +508,33 @@ class Handler(BaseHTTPRequestHandler):
                 if was_pinned:
                     poke_display(self.opts)
                 return self._json(result)
+            if path == "/api/plan":
+                title = str(req.get("title", ""))
+                snap = self.state.snapshot()
+                recipe = next((r for r in snap["saved"] if r["title"] == title), None)
+                if not recipe:
+                    raise UserError("No such recipe.")
+                day = None
+                if req.get("date"):
+                    try:
+                        day = date.fromisoformat(str(req["date"]))
+                    except ValueError:
+                        raise UserError("That isn't a date.")
+                    if day < today():
+                        raise UserError("That date has already passed.")
+                if (day.isoformat() if day else None) == recipe.get("planned"):
+                    return self._json(snap)
+                entity, plan = self.opts["calendar_entity"], {}
+                if day:
+                    plan = {"planned": day.isoformat()}
+                    if entity:
+                        uid = cal_add(entity, recipe, day)
+                        plan.update({"cal_entity": entity, **({"cal_uid": uid} if uid else {})})
+                try:
+                    cal_remove(recipe.get("cal_entity"), recipe.get("cal_uid"))
+                except UserError as exc:
+                    log.warning("Couldn't remove the old calendar event for %s: %s", title, exc)
+                return self._json(self.state.update(lambda d: set_plan(d, title, plan)))
             if path == "/api/kind":
                 if req.get("kind") not in KINDS:
                     raise UserError("Unknown kind of dish.")
@@ -368,6 +559,7 @@ def main() -> None:
     os.makedirs(args.data, exist_ok=True)
     Handler.opts = load_options(args.options)
     Handler.state = State(os.path.join(args.data, "state.json"))
+    threading.Thread(target=expire_loop, args=(Handler.state,), daemon=True).start()
     threading.Thread(target=classify_missing, args=(Handler.opts, Handler.state), daemon=True).start()
     log.info("Serving on port %d (helper token %s)", args.port, "set" if Handler.opts["helper_token"] else "NOT set")
     ThreadingHTTPServer(("0.0.0.0", args.port), Handler).serve_forever()

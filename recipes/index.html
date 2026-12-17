@@ -50,6 +50,13 @@
   .group:first-child { margin-top: 4px; }
   .group + .recipe { border-top: 0; padding-top: 4px; }
   select.kind { font: inherit; font-size: 13px; color: var(--muted); background: transparent; border: 1px solid var(--line); border-radius: 8px; padding: 2px 4px; margin-left: 6px; }
+  .when { display: inline-flex; align-items: center; gap: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 999px; padding: 2px 4px 2px 10px; font-size: 14px; font-weight: 600; margin: 0 0 8px; }
+  .when button { padding: 2px 8px; font-size: 13px; }
+  .planrow input[type=date] { font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text); }
+  .soon { display: flex; align-items: center; gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .soon:first-child { border-top: 0; }
+  .soon .d { min-width: 92px; font-weight: 600; color: var(--green-d); }
+  .soon .t { flex: 1; }
   @keyframes s { to { transform: rotate(360deg); } }
 </style>
 </head>
@@ -64,6 +71,12 @@
   </section>
 
   <section class="card" id="pinbar" hidden></section>
+
+  <section class="card" id="soonCard" hidden>
+    <h2>Coming up</h2>
+    <div id="soon"></div>
+    <div class="muted" id="calNote" style="font-size:14px;margin-top:6px"></div>
+  </section>
 
   <section class="card">
     <h2>Add a recipe</h2>
@@ -96,6 +109,14 @@ const FACES = { love: "😋 Loved it", ok: "🙂 Fine", no: "👎 Not again" };
 const KINDS = { main: "🍽️ Mains", soup: "🍲 Soups & stews", salad: "🥗 Salads", side: "🥕 Sides", breakfast: "🍳 Breakfast",
   snack: "🧀 Snacks & starters", dessert: "🍰 Desserts", baking: "🍞 Baking & bread", drink: "🍹 Drinks", sauce: "🫙 Sauces & dressings" };
 let filter = "all";
+let planning = null;   // title whose date picker is open
+const DAY = 864e5;
+function niceDate(d) {
+  const diff = Math.round((new Date(d + "T12:00") - new Date((S.today || d) + "T12:00")) / DAY);
+  if (diff === 0) return "Today";
+  if (diff === 1) return "Tomorrow";
+  return new Date(d + "T12:00").toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+}
 let rating = null;   // {title, where: "pin" | "saved"}: the rate box that is open
 let picked = null;   // {name, file: base64}
 const isLink = t => /^https?:\/\/\S+$/i.test(t.trim());
@@ -138,6 +159,7 @@ function card(r, n) {
   return `<div class="recipe ${isPinned(r) ? "pinned" : ""}">
     <h3>${esc(r.title)}${isPinned(r) ? '<span class="badge">On display</span>' : ""}</h3>
     ${verdict(r.title)}
+    ${r.planned ? `<div class="when">📅 ${esc(niceDate(r.planned))}<button class="plain" data-unplan="${esc(r.title)}" title="Remove date">✕</button></div>` : ""}
     <div class="meta"><select class="kind" data-kindfor="${esc(r.title)}" title="Kind of dish">${r.kind in KINDS ? "" : '<option value="">Not sorted yet</option>'}${
       Object.entries(KINDS).map(([k, v]) => `<option value="${k}" ${r.kind === k ? "selected" : ""}>${v}</option>`).join("")}</select>
     ${[r.servings && (/^[\d\s\-–\/]+$/.test(String(r.servings)) ? r.servings + " servings" : r.servings), r.minutes && r.minutes + " min"].filter(Boolean).map(x => " · " + x).join("")}</div>
@@ -148,8 +170,12 @@ function card(r, n) {
     <div class="row">${isPinned(r)
       ? `<button class="secondary" data-unpin>Remove from display</button>`
       : `<button data-pin="${n}">Show on display</button>`}
+      <button class="plain" data-planfor="${esc(r.title)}">${r.planned ? "Change date" : "📅 Plan it"}</button>
       <button class="plain" data-ratefor="${esc(r.title)}" data-where="saved">${ratingOf(r.title) ? "Change rating" : "Rate"}</button>
       <button class="plain" data-del="${n}">Delete</button></div>
+    ${planning === r.title ? `<div class="row planrow"><span class="muted">Make it on</span>
+      <input type="date" data-datefor="${esc(r.title)}" min="${esc(S.today || "")}" value="${esc(r.planned || "")}">
+      <button class="plain" data-closeplan>Cancel</button></div>` : ""}
     ${rating && rating.where === "saved" && rating.title === r.title ? rateBox(r.title, false) : ""}
   </div>`;
 }
@@ -172,6 +198,11 @@ function render() {
     <div class="row" style="margin-top:10px"><button class="secondary" data-unpin>Remove from display</button>
       <button class="plain" data-ratefor="${esc(S.pinned.title)}" data-where="pin">${ratingOf(S.pinned.title) ? "Change rating" : "Ate it? Rate it"}</button></div>
     ${rating && rating.where === "pin" && rating.title === S.pinned.title ? rateBox(S.pinned.title, false) : ""}`;
+  const soon = S.saved.filter(r => r.planned).sort((a, b) => a.planned.localeCompare(b.planned));
+  $("soonCard").hidden = !soon.length;
+  $("soon").innerHTML = soon.map(r => `<div class="soon"><span class="d">${esc(niceDate(r.planned))}</span>
+    <span class="t">${esc(r.title)}</span><button class="plain" data-unplan="${esc(r.title)}" title="Remove date">✕</button></div>`).join("");
+  $("calNote").textContent = S.calendar ? "" : "Calendar not connected yet: dates are only kept here.";
   const asks = S.to_rate || [];
   $("rateCard").hidden = !asks.length;
   $("toRate").innerHTML = asks.map(t => rateBox(t, true)).join("");
@@ -209,6 +240,10 @@ document.addEventListener("click", e => {
   const t = e.target;
   if (t.dataset.pin !== undefined) run("Sending to the display…", () => api("api/pin", { index: Number(t.dataset.pin) }));
   if (t.dataset.unpin !== undefined) run("Removing…", () => api("api/pin", { index: null }));
+  if (t.dataset.planfor !== undefined) { planning = planning === t.dataset.planfor ? null : t.dataset.planfor; render();
+    const inp = document.querySelector("input[data-datefor]"); if (inp && inp.showPicker) try { inp.showPicker(); } catch (_) {} }
+  if (t.dataset.closeplan !== undefined) { planning = null; render(); }
+  if (t.dataset.unplan !== undefined) run("Removing the date…", () => api("api/plan", { title: t.dataset.unplan, date: null }));
   if (t.dataset.filter !== undefined) { filter = t.dataset.filter; render(); }
   if (t.dataset.ratefor !== undefined) { const w = { title: t.dataset.ratefor, where: t.dataset.where };
     rating = rating && rating.title === w.title && rating.where === w.where ? null : w; render(); }
@@ -221,6 +256,8 @@ document.addEventListener("click", e => {
 });
 document.addEventListener("change", e => {
   const t = e.target;
+  if (t.dataset.datefor !== undefined && t.value) run(S.calendar ? "Adding to the calendar…" : "Saving…",
+    () => api("api/plan", { title: t.dataset.datefor, date: t.value }).then(s => { planning = null; return s; }));
   if (t.dataset.kindfor !== undefined && t.value) run("Saving…", () => api("api/kind", { title: t.dataset.kindfor, kind: t.value }));
 });
 api("api/state").then(s => { S = s; render(); }).catch(() => {});
