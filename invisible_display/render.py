@@ -9,6 +9,7 @@ import calendar as pycal
 import datetime as dt
 import functools
 import math
+import re
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -199,6 +200,11 @@ def weather_summary(wx: Weather | None, today: dt.date) -> tuple[str, str] | Non
     return kind, "  ·  ".join(bits)
 
 
+def plain_title(title: str) -> str:
+    """Drop a leading emoji (the Recipes app's meal events start with "🍽️ "): the display font can't draw it."""
+    return re.sub(r"^[^\w(\"'¡¿]+", "", title).strip() or title
+
+
 def _header(c: Canvas, left: str, right: str = "", summary: tuple[str, str] | None = None):
     c.text(24, 8, left, 30, bold=True)
     if summary:
@@ -288,7 +294,7 @@ def calendar_page(W: int, H: int, now: dt.datetime, events: list[Event] | None,
                 c.rect(bx, y + 4, bx + 21, y + 25, fill=0, r=3)
                 c.text(bx + 10.5, y + 15, ch, 15, bold=True, anchor="mm", fill=255)
             title_x = tx + 24 * len(e.tag) + 8
-            c.text(title_x, y + 3, c.fit(e.title, 19, X1 - title_x), 19)
+            c.text(title_x, y + 3, c.fit(plain_title(e.title), 19, X1 - title_x), 19)
         y += heights[kind]
     if hidden:
         c.text(X0, y + 4, f"+ {hidden} more", 16, bold=True)
