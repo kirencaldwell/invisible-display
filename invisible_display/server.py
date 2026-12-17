@@ -53,8 +53,6 @@ DEFAULTS = {
     "todo_entity": "",                  # to-do entity shown on the calendar page ("" = none)
     "todo_title": "To do",
     "recipe_url": "",                   # pinned-recipe endpoint of the CSA Recipes add-on ("" = feature off)
-    "meals_calendar": "",               # calendar of planned meals: gets its own page, kept off the calendar page
-    "meals_days": 7,
     "ha_url": "",
     "ha_token": "",
 }
@@ -104,7 +102,6 @@ class Data:
         self.location = ""
         self.cal_defs: list[dict] = []
         self.cal_events: dict[str, list[ha.Event]] = {}
-        self.meal_events: list[ha.Event] | None = None
         self.weather: ha.Weather | None = None
         self.lists: dict[str, list[str]] = {}
         self.recipe: dict | None = None
@@ -133,9 +130,8 @@ class Data:
                 raise
             found = {}          # HA has no calendar integration loaded yet
         log.info("Calendar entities in Home Assistant: %s", ", ".join(found) or "(none)")
-        if not defs:            # every calendar except the meals one, which has its own page
-            defs = [{"entity_id": eid, "name": name} for eid, name in found.items()
-                    if eid != self.opts["meals_calendar"]]
+        if not defs:
+            defs = [{"entity_id": eid, "name": name} for eid, name in found.items()]
         for d in defs:
             d.setdefault("name", found.get(d["entity_id"]) or d["entity_id"])
             d["name"] = d.get("name") or found.get(d["entity_id"]) or d["entity_id"]
@@ -168,7 +164,6 @@ class Data:
             now = dt.datetime.now(self.tz)
             with self.lock:
                 self.cal_events = {"demo": demo.events(now)}
-                self.meal_events = demo.meals(now) if self.opts["meals_calendar"] else None
             return
         now = dt.datetime.now(self.tz)
         start = dt.datetime.combine(now.date(), dt.time(0), self.tz)
@@ -181,14 +176,6 @@ class Data:
                     self.cal_events[d["entity_id"]] = evs
             except Exception as exc:
                 log.warning("Calendar %s failed (keeping previous data): %s", d["entity_id"], exc)
-        if self.opts["meals_calendar"]:
-            try:
-                raw = self.ha.calendar_events(self.opts["meals_calendar"], start,
-                                              start + dt.timedelta(days=self.opts["meals_days"]))
-                with self.lock:
-                    self.meal_events = ha.parse_events(raw, "M", self.tz)
-            except Exception as exc:
-                log.warning("Meals calendar %s failed (keeping previous data): %s", self.opts["meals_calendar"], exc)
 
     def refresh_weather(self) -> None:
         now = dt.datetime.now(self.tz)
@@ -280,10 +267,6 @@ class Data:
                 return None
             return ha.merge_events([e for evs in self.cal_events.values() for e in evs])
 
-    def meals(self) -> list[ha.Event] | None:
-        with self.lock:
-            return self.meal_events
-
     def legend(self) -> list[tuple[str, str]]:
         return [(d["tag"], d["name"]) for d in self.cal_defs]
 
@@ -322,19 +305,13 @@ class Frames:
     def __init__(self, opts: dict, data: Data):
         self.opts, self.data = opts, data
         self.W, self.H = DISPLAYS[opts["display_model"]]
-        self.pages = ["calendar", "weather"] + (["lists"] if opts["lists"] else []) + \
-            (["meals"] if opts["meals_calendar"] else [])
-
-    def rotation(self) -> list[str]:
-        """The pages to cycle through now: the meals page only while some meal is planned."""
-        return [p for p in self.pages if p != "meals" or self.data.meals()]
+        self.pages = ["calendar", "weather"] + (["lists"] if opts["lists"] else [])
 
     def page_at(self, now: dt.datetime) -> str:
         if self.data.pinned_recipe():           # a pinned recipe stays up until it is deselected
             return "recipe"
         slot = int(now.timestamp() // (self.opts["page_minutes"] * 60))
-        pages = self.rotation()
-        return pages[slot % len(pages)]
+        return self.pages[slot % len(self.pages)]
 
     def render(self, page: str, now: dt.datetime):
         o = self.opts
@@ -348,8 +325,6 @@ class Frames:
             return render.recipe_page(self.W, self.H, self.data.pinned_recipe() or {})
         if page == "lists":
             return render.lists_page(self.W, self.H, now, self.data.list_columns(), wx)
-        if page == "meals":
-            return render.meals_page(self.W, self.H, now, self.data.meals(), wx, days=o["meals_days"])
         return render.weather_page(self.W, self.H, now, wx, self.data.location, clock24=o["clock_24h"])
 
 

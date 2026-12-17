@@ -85,12 +85,3 @@ def recipe() -> dict:
                       "Simmer the farro in salted water for 20 minutes, then drain.",
                       "Saute the onion in oil until soft, add the kale and cook until wilted.",
                       "Fold the farro into the kale, top with squash and feta, and serve warm."]}
-
-
-def meals(now: dt.datetime) -> list[Event]:
-    d0 = dt.datetime.combine(now.date(), dt.time(0), now.tzinfo)
-    day = dt.timedelta(days=1)
-    plan = [(0, "🍽️ Delicata squash tacos with chipotle crema"), (1, "🍽️ Kale, orange & fennel salad"),
-            (1, "🍽️ Thumbprint cookies"), (3, "🍽️ Braised chicken thighs with fennel, carrots and potatoes, plus a very long name"),
-            (5, "🍽️ Miso glazed carrots")]
-    return [Event(d0 + n * day, d0 + (n + 1) * day, t, True, "M") for n, t in plan]
