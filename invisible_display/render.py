@@ -200,6 +200,11 @@ def weather_summary(wx: Weather | None, today: dt.date) -> tuple[str, str] | Non
     return kind, "  ·  ".join(bits)
 
 
+def plain_title(title: str) -> str:
+    """Drop a leading emoji (the Recipes app's meal events start with "🍽️ "): the display font can't draw it."""
+    return re.sub(r"^[^\w(\"'¡¿]+", "", title).strip() or title
+
+
 def _header(c: Canvas, left: str, right: str = "", summary: tuple[str, str] | None = None):
     c.text(24, 8, left, 30, bold=True)
     if summary:
@@ -289,7 +294,7 @@ def calendar_page(W: int, H: int, now: dt.datetime, events: list[Event] | None,
                 c.rect(bx, y + 4, bx + 21, y + 25, fill=0, r=3)
                 c.text(bx + 10.5, y + 15, ch, 15, bold=True, anchor="mm", fill=255)
             title_x = tx + 24 * len(e.tag) + 8
-            c.text(title_x, y + 3, c.fit(e.title, 19, X1 - title_x), 19)
+            c.text(title_x, y + 3, c.fit(plain_title(e.title), 19, X1 - title_x), 19)
         y += heights[kind]
     if hidden:
         c.text(X0, y + 4, f"+ {hidden} more", 16, bold=True)
@@ -407,62 +412,6 @@ def lists_page(W: int, H: int, now: dt.datetime, lists: list[tuple[str, list[str
             k = len(shown)
             c.text(x0 + (k // per) * (subw + 8) + 2, 104 + (k % per) * row + 2,
                    f"+ {len(items) - len(shown)} more", fs - 1, bold=True)
-    return c.done()
-
-
-def meal_title(title: str) -> str:
-    """Event titles start with an emoji (e.g. "🍽️ Squash curry") that the display font can't draw."""
-    return re.sub(r"^[^\w(\"'¡¿]+", "", title).strip() or title
-
-
-def meals_page(W: int, H: int, now: dt.datetime, meals: list[Event] | None, wx: Weather | None = None,
-               days: int = 7) -> Image.Image:
-    """The planned meals for the coming days, one row per day."""
-    c = Canvas(W, H)
-    _header(c, "Meals", f"{now:%a %b} {now.day}", weather_summary(wx, now.date()))
-    if meals is None:
-        c.text(24, 90, "Meals calendar unavailable", 22)
-        return c.done()
-    today = now.date()
-    by_day: dict[dt.date, list[str]] = {}
-    for e in sorted(meals, key=lambda e: e.start):
-        d = e.start.date()
-        last = (e.end - dt.timedelta(seconds=1)).date() if e.all_day else d
-        while d <= last:
-            by_day.setdefault(d, []).append(meal_title(e.title))
-            d += dt.timedelta(days=1)
-    top, bottom = 60, c.LH - 10
-    row = (bottom - top) / days
-    for i in range(days):
-        d = today + dt.timedelta(days=i)
-        y = top + i * row
-        if i:
-            c.line(24, y, 776, y, w=1)
-        label = "Today" if i == 0 else "Tomorrow" if i == 1 else f"{d:%A}"
-        c.text(24, y + row / 2 - 13, label, 20, bold=True)
-        c.text(24, y + row / 2 + 10, f"{d:%b} {d.day}", 15)
-        names = by_day.get(d, [])
-        x, maxw = 190, 776 - 190
-        if not names:
-            c.line(x, y + row / 2, x + 24, y + row / 2, w=2)
-            continue
-        if len(names) == 1:
-            lines = _wrap(c, names[0], 24, maxw, bold=True)
-            if len(lines) > 2:
-                lines = [lines[0], c.fit(" ".join(lines[1:]), 24, maxw, bold=True)]
-            fs = 24 if len(lines) == 1 or row >= 62 else 19
-            lh = fs + 6
-            y0 = y + row / 2 - len(lines) * lh / 2 + 2
-            for k, ln in enumerate(lines):
-                c.text(x, y0 + k * lh, c.fit(ln, fs, maxw, bold=True), fs, bold=True)
-        else:
-            fs = 20 if len(names) == 2 else 16
-            lh = fs + 6
-            shown = names[:3]
-            y0 = y + row / 2 - len(shown) * lh / 2 + 2
-            for k, n in enumerate(shown):
-                extra = f"  + {len(names) - 3} more" if k == 2 and len(names) > 3 else ""
-                c.text(x, y0 + k * lh, c.fit(n, fs, maxw - c.textw(extra, fs)) + extra, fs, bold=k == 0)
     return c.done()
 
 
