@@ -433,7 +433,8 @@ def trip_page(W: int, H: int, trip: dict) -> Image.Image:
     c = Canvas(W, H)
     title, label = trip.get("title") or "Trip", trip.get("trip") or ""
     items = trip.get("items") or []
-    right = c.fit(label, 20, 360)
+    tw = min(c.textw(title, 30, True), 440)
+    right = c.fit(label, 20, 752 - tw - 32)
     c.text(24, 8, c.fit(title, 30, 752 - c.textw(right, 20) - 24, True), 30, bold=True)
     c.text(776, 16, right, 20, anchor="ra")
     c.line(24, 52, 776, 52, w=3)
@@ -445,13 +446,14 @@ def trip_page(W: int, H: int, trip: dict) -> Image.Image:
     bottom -= 22
     # rows: a heading row whenever the group changes, then the item rows
     rows, last = [], None
+    grouped = len({g for g, _ in items}) > 1      # one category or one phase: no headings needed
     for group, text in items:
-        if group and group != last:
+        if grouped and group and group != last:
             rows.append(("h", group))
             last = group
         rows.append(("i", text))
     avail = bottom - top
-    layouts = [(2, 30, 19), (2, 26, 17), (3, 26, 16), (3, 23, 15), (4, 23, 14), (4, 21, 13), (4, 19, 12)]
+    layouts = [(1, 38, 24), (1, 32, 21), (2, 32, 20), (2, 30, 19), (2, 26, 17), (3, 26, 16), (3, 23, 15), (4, 23, 14), (4, 21, 13), (4, 19, 12)]
     cols, row, fs = next((l for l in layouts if l[0] * int(avail // l[1]) >= len(rows)), layouts[-1])
     per = int(avail // row)
     gap = 18
