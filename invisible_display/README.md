@@ -39,6 +39,7 @@ weather entity. Location, timezone and units follow your Home Assistant settings
 | `agenda_days` | `7` | How many days the agenda looks ahead. |
 | `lists` | `[]` | To-do entities for the Lists page: `entity_id` (+ optional `title`, and `title_entity`: an entity whose state becomes the column title, e.g. `sensor.trip_list_title`). Empty = no Lists page. |
 | `lists_refresh_minutes` | `5` | |
+| `trip_pin_entity` / `trip_list_entity` / `trip_title_entity` | `""` | Trip page: while the pin entity (e.g. `input_boolean.trip_on_display`) is on, a full-screen page of the list entity's open items (grouped by their descriptions) stays up instead of the rotation. The title entity's state is the page title and its `trip` attribute the label on the right. |
 | `todo_entity` / `todo_title` | `""` / `To do` | A to-do entity shown as a checklist under the mini month on the calendar page. |
 | `calendar_refresh_minutes` / `weather_refresh_minutes` | `15` / `30` | |
 

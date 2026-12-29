@@ -128,6 +128,14 @@ class HA:
         )
         return [i["summary"] for i in resp["service_response"][entity_id]["items"]]
 
+    def todo_items_full(self, entity_id: str) -> list[tuple[str, str]]:
+        """Open items as (description, summary), in list order; the trip page groups by description."""
+        resp = self._req(
+            "/api/services/todo/get_items?return_response",
+            {"entity_id": entity_id, "status": "needs_action"},
+        )
+        return [(i.get("description") or "", i["summary"]) for i in resp["service_response"][entity_id]["items"]]
+
     def forecast(self, entity_id: str, kind: str) -> list[dict]:
         resp = self._req(
             "/api/services/weather/get_forecasts?return_response",
