@@ -427,6 +427,65 @@ def _wrap(c: Canvas, text: str, size: int, maxw: float, bold=False) -> list[str]
     return lines + [cur] if cur else lines
 
 
+def trip_page(W: int, H: int, trip: dict) -> Image.Image:
+    """A pinned trip list (packing list or checklist) across the whole screen, grouped by category or phase, in
+    newspaper columns. Stays up until it is switched off in HA."""
+    c = Canvas(W, H)
+    title, label = trip.get("title") or "Trip", trip.get("trip") or ""
+    items = trip.get("items") or []
+    right = c.fit(label, 20, 360)
+    c.text(24, 8, c.fit(title, 30, 752 - c.textw(right, 20) - 24, True), 30, bold=True)
+    c.text(776, 16, right, 20, anchor="ra")
+    c.line(24, 52, 776, 52, w=3)
+    top, bottom = 64, c.LH - 10
+    if not items:
+        c.text(24, top + 10, "All done", 24, bold=True)
+        return c.done()
+    c.text(776, bottom - 18, f"{len(items)} to go", 15, anchor="ra")
+    bottom -= 22
+    # rows: a heading row whenever the group changes, then the item rows
+    rows, last = [], None
+    for group, text in items:
+        if group and group != last:
+            rows.append(("h", group))
+            last = group
+        rows.append(("i", text))
+    avail = bottom - top
+    layouts = [(2, 30, 19), (2, 26, 17), (3, 26, 16), (3, 23, 15), (4, 23, 14), (4, 21, 13), (4, 19, 12)]
+    cols, row, fs = next((l for l in layouts if l[0] * int(avail // l[1]) >= len(rows)), layouts[-1])
+    per = int(avail // row)
+    gap = 18
+    colw = (752 - gap * (cols - 1)) / cols
+    cap = cols * per
+    # no heading alone at the foot of a column: move it to the top of the next one
+    k = 0
+    while k < len(rows):
+        if rows[k][0] == "h" and k % per == per - 1:
+            rows.insert(k, ("s", ""))
+        k += 1
+    shown = rows if len(rows) <= cap else rows[:cap - 1]
+    box = fs - 3
+    for k, (kind, text) in enumerate(shown):
+        col, r = divmod(k, per)
+        x, y = 24 + col * (colw + gap), top + r * row
+        if kind == "s":
+            continue
+        if kind == "h":
+            c.text(x, y + 3, c.fit(text.upper(), fs - 2, colw, bold=True), fs - 2, bold=True)
+            c.line(x, y + row - 3, x + colw - 4, y + row - 3, w=1)
+        else:
+            c.rect(x + 2, y + 3, x + 2 + box, y + 3 + box, outline=0, w=2 if fs >= 15 else 1, r=2)
+            c.text(x + box + 9, y + 1, c.fit(text, fs, colw - box - 12), fs)
+    if len(shown) < len(rows):
+        more = sum(1 for kind, _ in rows[len(shown):] if kind == "i")
+        col, r = divmod(len(shown), per)
+        c.text(24 + col * (colw + gap) + 2, top + r * row + 2, f"+ {more} more", fs - 1, bold=True)
+    for i in range(1, cols):
+        xl = 24 + i * (colw + gap) - gap / 2
+        c.line(xl, top, xl, bottom, w=1)
+    return c.done()
+
+
 def recipe_page(W: int, H: int, recipe: dict) -> Image.Image:
     """A pinned recipe: ingredients on the left (CSA-box items in bold with a dot), numbered steps on the right."""
     c = Canvas(W, H)

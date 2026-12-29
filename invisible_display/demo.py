@@ -85,3 +85,13 @@ def recipe() -> dict:
                       "Simmer the farro in salted water for 20 minutes, then drain.",
                       "Saute the onion in oil until soft, add the kale and cook until wilted.",
                       "Fold the farro into the kale, top with squash and feta, and serve warm."]}
+
+
+def trip() -> dict:
+    """A pinned trip page (set DEMO_TRIP=1)."""
+    items = [("Basic Gear", "Phone (charged) (K, S)"), ("Basic Gear", "Sunglasses (S)"), ("Basic Gear", "Medical Kit (K)"),
+             ("Food", "Snacks + pocket snacks (K)"), ("Food", "Toddler snacks (K)"), ("Food", "Insulated bottles (K)"),
+             ("Car", "Tire chains (K)"), ("Car", "Snow shovel (K)"), ("Car", "Car seat (D)"),
+             ("Ski Gear", "Skis + bindings (K, S)"), ("Ski Gear", "Ski boots (K, S)"), ("Ski Gear", "Ski poles (K, S)"),
+             ("Davis - Snow Gear", "Snow suit (D)"), ("Davis - Snow Gear", "Mittens (D)"), ("Davis - Snow Gear", "Sled (D)")]
+    return {"title": "Packing", "trip": "Crystal Van Ski Trip · Jan 1", "items": items * 3}

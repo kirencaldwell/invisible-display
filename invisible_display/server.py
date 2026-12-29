@@ -54,6 +54,11 @@ DEFAULTS = {
     "todo_entity": "",                  # to-do entity shown on the calendar page ("" = none)
     "todo_title": "To do",
     "recipe_url": "",                   # pinned-recipe endpoint of the CSA Recipes add-on ("" = feature off)
+    # Trip page: while trip_pin_entity is "on", a full-screen page of trip_list_entity's open items stays up (like a
+    # pinned recipe). trip_title_entity's state is the page title and its `trip` attribute the right-hand label.
+    "trip_pin_entity": "",
+    "trip_list_entity": "",
+    "trip_title_entity": "",
     "ha_url": "",
     "ha_token": "",
 }
@@ -107,6 +112,7 @@ class Data:
         self.lists: dict[str, list[str]] = {}
         self.list_titles: dict[str, str] = {}   # column titles read from each list's title_entity
         self.recipe: dict | None = None
+        self.trip: dict | None = None            # {"title", "trip", "items": [(group, text)]} while pinned
         self.core_version = ""
         self.versions: dict[str, str] = {}      # Home Assistant OS / Supervisor, for the update-triggered tests
         self.configured = False
@@ -228,6 +234,35 @@ class Data:
                    "lists": {k: len(v) for k, v in self.lists.items()}}
         return out
 
+    def refresh_trip(self) -> None:
+        o = self.opts
+        if self.demo:
+            with self.lock:
+                self.trip = demo.trip() if os.environ.get("DEMO_TRIP") else None
+            return
+        try:
+            pinned = self.ha.state(o["trip_pin_entity"]).get("state") == "on"
+            trip = None
+            if pinned:
+                items = self.ha.todo_items_full(o["trip_list_entity"])
+                title, label = "Trip", ""
+                if o["trip_title_entity"]:
+                    t = self.ha.state(o["trip_title_entity"])
+                    title = t.get("state") or title
+                    label = str((t.get("attributes") or {}).get("trip") or "")
+                trip = {"title": title, "trip": label, "items": items}
+        except Exception as exc:
+            log.warning("Trip page refresh failed (keeping previous): %s", exc)
+            return
+        with self.lock:
+            if bool(trip) != bool(self.trip):
+                log.info("trip page: %s", f"{trip['title']} ({len(trip['items'])} items)" if trip else "off")
+            self.trip = trip
+
+    def pinned_trip(self) -> dict | None:
+        with self.lock:
+            return self.trip
+
     def pinned_recipe(self) -> dict | None:
         with self.lock:
             return self.recipe
@@ -282,7 +317,7 @@ class Data:
 
     def run(self) -> None:
         """Background loop; also retries configuration while HA is still starting."""
-        last_cal = last_wx = last_lists = last_recipe = 0.0
+        last_cal = last_wx = last_lists = last_recipe = last_trip = 0.0
         while True:
             try:
                 if not self.configured:
@@ -301,6 +336,9 @@ class Data:
                 if self.opts["recipe_url"] and now - last_recipe >= 60:
                     self.refresh_recipe()
                     last_recipe = now
+                if self.opts["trip_pin_entity"] and now - last_trip >= 60:
+                    self.refresh_trip()
+                    last_trip = now
                 if self.list_entities() and now - last_lists >= self.opts["lists_refresh_minutes"] * 60:
                     self.refresh_lists()
                     last_lists = now
@@ -320,6 +358,8 @@ class Frames:
     def page_at(self, now: dt.datetime) -> str:
         if self.data.pinned_recipe():           # a pinned recipe stays up until it is deselected
             return "recipe"
+        if self.data.pinned_trip():             # the trip page stays up until it is switched off in HA
+            return "trip"
         slot = int(now.timestamp() // (self.opts["page_minutes"] * 60))
         return self.pages[slot % len(self.pages)]
 
@@ -333,6 +373,8 @@ class Frames:
                                         agenda_days=o["agenda_days"], wx=wx)
         if page == "recipe":
             return render.recipe_page(self.W, self.H, self.data.pinned_recipe() or {})
+        if page == "trip":
+            return render.trip_page(self.W, self.H, self.data.pinned_trip() or {})
         if page == "lists":
             return render.lists_page(self.W, self.H, now, self.data.list_columns(), wx)
         return render.weather_page(self.W, self.H, now, wx, self.data.location, clock24=o["clock_24h"])
@@ -398,7 +440,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if url.path.startswith("/preview/") and url.path.endswith(".png"):
             page = url.path[len("/preview/"):-4]
-            if page in self.frames.pages or (page == "recipe" and self.frames.data.pinned_recipe()):
+            if page in self.frames.pages or (page == "recipe" and self.frames.data.pinned_recipe()) \
+                    or (page == "trip" and self.frames.data.pinned_trip()):
                 buf = io.BytesIO()
                 self.frames.render(page, now).convert("L").save(buf, "PNG")
                 return self._send(200, buf.getvalue(), "image/png")
@@ -453,8 +496,10 @@ def main() -> None:
         data.refresh_weather()
         if data.list_entities():
             data.refresh_lists()
+        if opts["trip_pin_entity"] or args.demo:
+            data.refresh_trip()
         now = dt.datetime.now(data.tz)
-        for page in frames.pages:
+        for page in frames.pages + (["trip"] if data.pinned_trip() else []):
             frames.render(page, now).convert("L").save(os.path.join(args.preview, f"{page}.png"))
             print("wrote", os.path.join(args.preview, f"{page}.png"))
         return
