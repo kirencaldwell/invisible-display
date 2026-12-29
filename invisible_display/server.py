@@ -48,7 +48,8 @@ DEFAULTS = {
     "agenda_days": 7,
     "calendar_refresh_minutes": 15,
     "weather_refresh_minutes": 30,
-    "lists": [],                        # [{entity_id: todo.x, title: "..."}]; [] = no lists page
+    "lists": [],                        # [{entity_id: todo.x, title: "...", title_entity: sensor.y}]; [] = no lists page
+                                        # title_entity: an entity whose state is the column title (falls back to title)
     "lists_refresh_minutes": 5,
     "todo_entity": "",                  # to-do entity shown on the calendar page ("" = none)
     "todo_title": "To do",
@@ -104,6 +105,7 @@ class Data:
         self.cal_events: dict[str, list[ha.Event]] = {}
         self.weather: ha.Weather | None = None
         self.lists: dict[str, list[str]] = {}
+        self.list_titles: dict[str, str] = {}   # column titles read from each list's title_entity
         self.recipe: dict | None = None
         self.core_version = ""
         self.versions: dict[str, str] = {}      # Home Assistant OS / Supervisor, for the update-triggered tests
@@ -236,6 +238,14 @@ class Data:
                 self.lists = {f"demo.{t}": items for t, items in demo.LISTS}
             return
         for eid in self.list_entities():
+            te = next((d.get("title_entity") for d in self.opts["lists"] if d["entity_id"] == eid), None)
+            if te:
+                try:
+                    title = str(self.ha.state(te).get("state") or "")
+                    with self.lock:
+                        self.list_titles[eid] = "" if title in ("unknown", "unavailable") else title
+                except Exception as exc:
+                    log.warning("List title %s failed (keeping previous): %s", te, exc)
             try:
                 items = self.ha.todo_items(eid)
                 with self.lock:
@@ -258,7 +268,7 @@ class Data:
 
     def list_columns(self) -> list[tuple[str, list[str] | None]]:
         with self.lock:
-            return [(d.get("title") or d["entity_id"], self.lists.get(d["entity_id"]))
+            return [(self.list_titles.get(d["entity_id"]) or d.get("title") or d["entity_id"], self.lists.get(d["entity_id"]))
                     for d in self.opts["lists"]]
 
     def events(self) -> list[ha.Event] | None:

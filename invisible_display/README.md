@@ -37,7 +37,7 @@ weather entity. Location, timezone and units follow your Home Assistant settings
 | `clock_24h` | `false` | |
 | `week_starts_monday` | `false` | Mini-month layout. |
 | `agenda_days` | `7` | How many days the agenda looks ahead. |
-| `lists` | `[]` | To-do entities for the Lists page: `entity_id` (+ optional `title`). Empty = no Lists page. |
+| `lists` | `[]` | To-do entities for the Lists page: `entity_id` (+ optional `title`, and `title_entity`: an entity whose state becomes the column title, e.g. `sensor.trip_list_title`). Empty = no Lists page. |
 | `lists_refresh_minutes` | `5` | |
 | `todo_entity` / `todo_title` | `""` / `To do` | A to-do entity shown as a checklist under the mini month on the calendar page. |
 | `calendar_refresh_minutes` / `weather_refresh_minutes` | `15` / `30` | |
