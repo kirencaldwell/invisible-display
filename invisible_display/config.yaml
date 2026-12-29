@@ -1,5 +1,5 @@
 name: Invisible Display
-version: "1.9.0"
+version: "1.10.0"
 slug: invisible_display
 description: Alternates your Home Assistant calendars and weather on an Invisible Computers e-paper display
 arch:
@@ -47,6 +47,7 @@ schema:
   lists:
     - entity_id: str
       title: str?
+      title_entity: str?
   lists_refresh_minutes: int(1,240)
   todo_entity: str?
   todo_title: str?
